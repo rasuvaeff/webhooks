@@ -32,9 +32,13 @@ final readonly class WebhookSecrets
         #[\SensitiveParameter]
         string ...$previous,
     ) {
-        $secrets = [];
+        if ($current === '') {
+            throw new InvalidArgumentException('Secret must not be empty');
+        }
 
-        foreach ([$current, ...$previous] as $secret) {
+        $secrets = [$current];
+
+        foreach ($previous as $secret) {
             if ($secret === '') {
                 throw new InvalidArgumentException('Secret must not be empty');
             }
