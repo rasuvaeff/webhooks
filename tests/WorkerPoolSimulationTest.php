@@ -11,6 +11,7 @@ use Rasuvaeff\PropertyTesting\Property;
 use Rasuvaeff\PropertyTesting\StateMachine\RuleSequence;
 use Rasuvaeff\Webhooks\InMemoryDeliveryStorage;
 use Rasuvaeff\Webhooks\Tests\Support\Sim\WorkerPoolMachine;
+use Testo\Assert;
 use Testo\Codecov\Covers;
 use Testo\Test;
 
@@ -36,6 +37,8 @@ final class WorkerPoolSimulationTest
         Classify::when($machine->crashed, label: 'a worker crashed holding work');
         Classify::when($machine->received->duplicates() !== [], label: 'a webhook POSTed twice');
         $machine->drain();
+
+        Assert::same($machine->unsettled(), []);
     }
 
     /** @return array<string, ArbitraryInterface> */

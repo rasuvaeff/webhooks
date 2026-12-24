@@ -36,26 +36,23 @@ final readonly class HttpWebhookDispatcher implements WebhookDispatcher
     ) {}
 
     #[\Override]
-    public function dispatch(WebhookEvent $event, WebhookEndpoint $endpoint): WebhookDelivery
+    public function dispatch(WebhookEvent $event, WebhookEndpoint $endpoint, WebhookDelivery $delivery): WebhookDelivery
     {
         $now = $this->clock->now();
-        $delivery = WebhookDelivery::create(event: $event, endpoint: $endpoint, createdAt: $now);
-        $signature = $this->signer->sign(
-            payload: $event->getPayload(),
-            secret: $endpoint->getSecret(),
-            timestamp: $now->getTimestamp(),
-            eventId: $event->getId(),
-        );
 
         $request = $this->requestFactory
             ->createRequest('POST', $endpoint->getUrl())
             ->withHeader('Content-Type', 'application/json')
-            ->withHeader('X-Webhook-Signature', $signature->toHeaderValue())
             ->withHeader('X-Webhook-Event', $event->getType())
-            ->withHeader('X-Webhook-Id', $event->getId())
             ->withBody($this->streamFactory->createStream($event->getPayload()));
 
+        // the endpoint's own headers first: whatever the signer returns must win
         foreach ($endpoint->getHeaders() as $name => $value) {
+            $request = $request->withHeader($name, $value);
+        }
+
+        // the signer owns the format — header names included; a retry is signed anew
+        foreach ($this->signer->sign(event: $event, endpoint: $endpoint, at: $now) as $name => $value) {
             $request = $request->withHeader($name, $value);
         }
 

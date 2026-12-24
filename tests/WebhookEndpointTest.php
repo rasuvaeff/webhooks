@@ -11,6 +11,7 @@ use Rasuvaeff\PropertyTesting\Gen;
 use Rasuvaeff\PropertyTesting\Property;
 use Rasuvaeff\Webhooks\Tests\Support\HostGenerators;
 use Rasuvaeff\Webhooks\WebhookEndpoint;
+use Rasuvaeff\Webhooks\WebhookSecrets;
 use Testo\Assert;
 use Testo\Codecov\Covers;
 use Testo\Data\DataProvider;
@@ -29,7 +30,7 @@ final class WebhookEndpointTest
         );
 
         Assert::same($endpoint->getUrl(), 'https://example.com/webhook');
-        Assert::same($endpoint->getSecret(), 'secret123');
+        Assert::same($endpoint->getSecrets()->all(), ['secret123']);
         Assert::same($endpoint->getHeaders(), []);
     }
 
@@ -327,5 +328,14 @@ final class WebhookEndpointTest
     {
         yield 'a private host' => [true];
         yield 'a public host' => [false];
+    }
+
+    public function acceptsSeveralSecretsForARotation(): void
+    {
+        $secrets = new WebhookSecrets('new', 'old');
+        $endpoint = new WebhookEndpoint(url: 'https://example.com/webhook', secret: $secrets);
+
+        Assert::same($endpoint->getSecrets(), $secrets);
+        Assert::same($endpoint->getSecrets()->current(), 'new');
     }
 }

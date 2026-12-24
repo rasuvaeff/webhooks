@@ -15,19 +15,17 @@ composer require rasuvaeff/webhooks
   owns id policy. `WebhookDelivery::create(id:)` exists too — keep it <= 32
   chars, the column width in yii3-webhooks-db.
 
-- Sign outbound: `HmacSha256Signer::sign(payload, secret, timestamp, eventId)` → `WebhookSignature`.
+- Sign outbound: `WebhookSigner::sign(event, endpoint, at)` → `array<header name, value>`. The signer owns the wire format, header names included; a dispatcher copies the headers onto the request. A retry is signed anew.
 - Canonical message: `"{len(eventId)}.{eventId}.{timestamp}.{len(payload)}.{payload}"`,
   where `payload` is the exact HTTP body string. The length prefixes are what
   keeps it canonical — `.` is legal inside an event id, and without them one
   signed string parses into several different triples (an intercepted delivery
   could be re-framed around the same signature).
-- Send `X-Webhook-Id: {eventId}` and `X-Webhook-Signature: t={ts},v1={hex}` headers.
-- Verify inbound: `WebhookVerifier::verify(payload, secret, signature, eventId)` returns bool.
+- `HmacSha256Signer` returns `X-Webhook-Id: {eventId}` and `X-Webhook-Signature: t={ts},v1={hex}` (names configurable). One secret => bytes identical to `yii3-webhooks` 2.x/3.x.
+- Several secrets (`new WebhookSecrets('new', 'old')` as the endpoint's `secret`) => one `v1` per secret, current first: zero-downtime key rotation.
+- Verify inbound: `WebhookVerifier::verify(payload, headers, secrets)` returns `?VerifiedWebhook` — `null` means reject. It never throws on a bad request. `HmacSha256Verifier` checks every `v1` against every secret; headers are matched case-insensitively; a header sent twice is rejected.
 - Use `hash_equals()` internally — never `===` for signatures.
-- Signing changed in 2.0: 1.x signed `"{eventId}.{timestamp}.{payload}"`. Neither
-  version accepts the other's signature, so receivers need a window accepting
-  both framings — legacy signer + rollout order in UPGRADE.md. roave reports the
-  release clean; it compares the PHP API, not the wire.
+- The wire format of 2.x/3.x of `yii3-webhooks` is kept byte for byte; 1.x signed `"{eventId}.{timestamp}.{payload}"` and is not accepted.
 - `WebhookDelivery` stores only `endpointUrl`, never the secret — but the URL is
   itself sensitive and NOT safe to log as-is: a query string is accepted and
   stored verbatim, so `https://host/hook?token=…` puts the receiver's credential
@@ -47,24 +45,29 @@ composer require rasuvaeff/webhooks
   `markDelivered()`/`markFailed()` ever write one. A claim writes a lease, not a
   status: the claimed delivery stays `Pending`. Otherwise a stale copy resurrects
   a finished delivery.
-- More than one worker => the storage must implement `ClaimingDeliveryStorage`;
-  `findPending()` hands the same rows to everyone and ignores backoff, and is not
-  a fallback — no claim means run one worker.
+- Workers take deliveries with `claimReady()`, never `findPending()`: the plain
+  read hands the same rows to everyone and ignores backoff.
+- `WebhookDispatcher::dispatch(event, endpoint, delivery)` records the attempt on
+  the delivery it is given and writes nothing to a storage. First attempt:
+  `WebhookDelivery::create()`; retry: the claimed copy. Never create a second
+  delivery for a retry.
 - `markDelivered()`/`markFailed()` are a compare-and-set on `Pending` — marking a
   delivery somebody else already finished is a silent no-op, in every storage.
 - `NonceStorage::add()` must be atomic and return false on duplicate nonce.
 - `ReplayGuard::accept()` throws `RuntimeException` when storage rejects a duplicate nonce.
-- Use event ID (from `X-Webhook-Id` header) as the nonce for replay protection.
+- Use `VerifiedWebhook::$eventId` as the nonce for replay protection — it is covered by the signature.
 - No HTTP client dependency — implement `WebhookDispatcher` in your adapter.
 
 ## API
 
-### Signing (outbound)
+### Signing (outbound) and verification (inbound)
 
 ```php
 use Rasuvaeff\Webhooks\HmacSha256Signer;
+use Rasuvaeff\Webhooks\HmacSha256Verifier;
 use Rasuvaeff\Webhooks\WebhookEndpoint;
 use Rasuvaeff\Webhooks\WebhookEvent;
+use Rasuvaeff\Webhooks\WebhookSecrets;
 
 $event = WebhookEvent::create(
     type: 'order.created',
@@ -72,32 +75,26 @@ $event = WebhookEvent::create(
     occurredAt: $clock->now(),   // optional
     id: $domainEvent->getId(),   // optional; omitted => 32-char hex
 );
+$endpoint = new WebhookEndpoint(url: $url, secret: 'whsec_...');
+// rotation: secret: new WebhookSecrets('whsec_new', 'whsec_old')
+$endpoint->getSecrets()->current(); // 'whsec_...'; ->all() = every secret, current first
 
-$signer = new HmacSha256Signer();
-$signature = $signer->sign(
-    payload: $event->getPayload(),
-    secret: $endpoint->getSecret(),
-    timestamp: $clock->now()->getTimestamp(),
-    eventId: $event->getId(),
-);
+$signer = new HmacSha256Signer(); // (signatureHeader: 'X-Webhook-Signature', idHeader: 'X-Webhook-Id')
+$headers = $signer->sign(event: $event, endpoint: $endpoint, at: $clock->now());
+// ['X-Webhook-Id' => $event->getId(), 'X-Webhook-Signature' => 't=1717228800,v1=<hex>[,v1=<hex>]']
 
-// X-Webhook-Id: {$event->getId()}
-$header = $signature->toHeaderValue(); // "t=1717228800,v1=<hex>"
+$verifier = new HmacSha256Verifier(clock: $clock, toleranceSeconds: 300); // same header-name arguments
+$verified = $verifier->verify(
+    payload: (string) $request->getBody(),          // raw bytes
+    headers: $request->getHeaders(),                // or ['X-Webhook-Id' => '...', ...]
+    secrets: new WebhookSecrets('whsec_...'),       // every secret still accepted
+); // ?VerifiedWebhook
+
+$verified?->eventId;  // non-empty-string
+$verified?->signedAt; // DateTimeImmutable
 ```
 
-`WebhookSigner` is the signing interface. Use `HmacSha256Signer` unless you need a compatible custom scheme.
-
-### Verification (inbound)
-
-```php
-use Rasuvaeff\Webhooks\WebhookSignature;
-use Rasuvaeff\Webhooks\WebhookVerifier;
-
-$verifier = new WebhookVerifier(signer: $signer, clock: $clock, toleranceSeconds: 300);
-$sig = WebhookSignature::fromHeaderValue($request->getHeaderLine('X-Webhook-Signature'));
-$eventId = $request->getHeaderLine('X-Webhook-Id');
-$valid = $verifier->verify(payload: $body, secret: $secret, signature: $sig, eventId: $eventId);
-```
+`WebhookSigner` / `WebhookVerifier` are the interfaces; another wire format is another pair of implementations.
 
 ### Replay protection
 
@@ -139,18 +136,9 @@ $policy->nextDelaySeconds($delivery->getAttempts()); // seconds until next attem
 
 `WebhookDeliveryStorage` is the persistence interface. Core provides `InMemoryDeliveryStorage`; production code should use a persistent backend.
 
-### Claiming deliveries (more than one worker)
+### Claiming deliveries (workers)
 
 ```php
-use Rasuvaeff\Webhooks\ClaimingDeliveryStorage;
-
-// ClaimingDeliveryStorage extends WebhookDeliveryStorage; InMemoryDeliveryStorage
-// and rasuvaeff/yii3-webhooks-db implement it. There is no fallback to
-// findPending() in a multi-worker loop: it hands the same batch to every worker.
-if (!$storage instanceof ClaimingDeliveryStorage) {
-    throw new \RuntimeException($storage::class . ' cannot claim; run a single worker instead');
-}
-
 $batch = $storage->claimReady(
     now: $now,
     readyThresholds: $policy->readyThresholds($now), // attempts => latest ready lastAttemptAt
@@ -159,13 +147,17 @@ $batch = $storage->claimReady(
     limit: 100,
 );
 
-foreach ($batch as $delivery) {
-    // deliver, then leave the claim:
-    //   $storage->markDelivered($delivery->withAttempt($now));
-    //   $storage->markFailed($delivery->withAttempt($now, error: $e));
-    // retryable failure — record the attempt and hand the lease back:
-    //   $storage->save($delivery->withAttempt($now, error: $e));
-    //   $storage->releaseClaim($delivery);
+foreach ($batch as $claimed) {
+    $delivery = $dispatcher->dispatch($event, $endpoint, $claimed); // same record, one more attempt
+
+    if ($delivery->getStatus() === WebhookDeliveryStatus::Delivered) {
+        $storage->markDelivered($delivery);
+    } elseif (!$policy->shouldRetry($delivery)) {
+        $storage->markFailed($delivery);
+    } else {
+        $storage->save($delivery);         // record the attempt
+        $storage->releaseClaim($delivery); // hand the lease back
+    }
 }
 ```
 
@@ -173,13 +165,13 @@ A claimed delivery stays `Pending`; ownership is a lease that expires, so a dead
 worker strands nothing. Exhausted deliveries (`attempts >= maxAttempts`) are
 claimed too — only the caller can mark them `Failed`.
 
-Claims are fenced (3.0): each copy from `claimReady()` carries its lease's token
+Claims are fenced: each copy from `claimReady()` carries its lease's token
 (`$delivery->getClaimToken()`, kept by `withAttempt()`/`withStatus()`). Once
 another worker has claimed the delivery, a late worker's `save()`,
 `markDelivered()`, `markFailed()` and `releaseClaim()` are dropped, so a lease
 overrun costs one duplicate POST and nothing else. Pass the claimed copy to
 those calls and save before releasing. Copies without a token (created, from
-`findPending()`/`getById()`) are not fenced. Implementing the interface:
+`findPending()`/`getById()`) are not fenced. Implementing the storage:
 store a token per `claimReady()` call, return `withClaimToken($token)` copies,
 apply token-carrying writes only while the stored token matches
 (`WHERE claimed_by = :token`), clear it with the lease.
@@ -189,6 +181,7 @@ apply token-carrying writes only while the stored token matches
 ```php
 interface WebhookDispatcher
 {
-    public function dispatch(WebhookEvent $event, WebhookEndpoint $endpoint): WebhookDelivery;
+    // one attempt; returns $delivery->withAttempt(...) and, on success, ->withStatus(Delivered)
+    public function dispatch(WebhookEvent $event, WebhookEndpoint $endpoint, WebhookDelivery $delivery): WebhookDelivery;
 }
 ```

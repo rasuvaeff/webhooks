@@ -5,7 +5,8 @@ declare(strict_types=1);
 namespace Rasuvaeff\Webhooks\Benchmarks;
 
 use Rasuvaeff\Webhooks\HmacSha256Signer;
-use Rasuvaeff\Webhooks\WebhookSignature;
+use Rasuvaeff\Webhooks\WebhookEndpoint;
+use Rasuvaeff\Webhooks\WebhookEvent;
 use Testo\Bench;
 
 /**
@@ -27,23 +28,28 @@ final class WebhookSigningBench
         calls: 1_000,
         iterations: 10,
     )]
-    public static function signSmallPayload(): WebhookSignature
+    public static function signSmallPayload(): array
     {
-        return (new HmacSha256Signer())->sign(
-            payload: self::SMALL_PAYLOAD,
-            secret: self::SECRET,
-            timestamp: self::TIMESTAMP,
-            eventId: self::EVENT_ID,
-        );
+        return self::sign(self::SMALL_PAYLOAD);
     }
 
-    public static function signLargePayload(): WebhookSignature
+    /**
+     * @return non-empty-array<non-empty-string, string>
+     */
+    public static function signLargePayload(): array
+    {
+        return self::sign(self::LARGE_PAYLOAD);
+    }
+
+    /**
+     * @return non-empty-array<non-empty-string, string>
+     */
+    private static function sign(string $payload): array
     {
         return (new HmacSha256Signer())->sign(
-            payload: self::LARGE_PAYLOAD,
-            secret: self::SECRET,
-            timestamp: self::TIMESTAMP,
-            eventId: self::EVENT_ID,
+            event: new WebhookEvent(id: self::EVENT_ID, type: 'bench', payload: $payload, occurredAt: new \DateTimeImmutable('@' . self::TIMESTAMP)),
+            endpoint: new WebhookEndpoint(url: 'https://partner.example.com/webhook', secret: self::SECRET),
+            at: new \DateTimeImmutable('@' . self::TIMESTAMP),
         );
     }
 }

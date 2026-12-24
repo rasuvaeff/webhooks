@@ -6,7 +6,7 @@ namespace Rasuvaeff\Webhooks\Tests\Support;
 
 /**
  * The steps a pool of workers can take against a delivery held in a
- * {@see \Rasuvaeff\Webhooks\ClaimingDeliveryStorage}: take a lease, give it
+ * {@see \Rasuvaeff\Webhooks\WebhookDeliveryStorage}: take a lease, give it
  * back, record a failed attempt, terminate the delivery, or simply let time
  * pass — which is what expires a lease and what clears a backoff.
  *

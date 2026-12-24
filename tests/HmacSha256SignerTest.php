@@ -4,19 +4,25 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Webhooks\Tests;
 
+use DateTimeImmutable;
+use InvalidArgumentException;
 use Rasuvaeff\PropertyTesting\ArbitraryInterface;
 use Rasuvaeff\PropertyTesting\Gen;
 use Rasuvaeff\PropertyTesting\Property;
 use Rasuvaeff\Webhooks\HmacSha256Signer;
-use Rasuvaeff\Webhooks\WebhookSignature;
+use Rasuvaeff\Webhooks\HmacSignatureHeader;
+use Rasuvaeff\Webhooks\WebhookEndpoint;
+use Rasuvaeff\Webhooks\WebhookEvent;
+use Rasuvaeff\Webhooks\WebhookSecrets;
 use Testo\Assert;
 use Testo\Codecov\Covers;
+use Testo\Data\DataProvider;
 use Testo\Lifecycle\BeforeTest;
 use Testo\Test;
 
 #[Test]
 #[Covers(HmacSha256Signer::class)]
-#[Covers(WebhookSignature::class)]
+#[Covers(HmacSignatureHeader::class)]
 final class HmacSha256SignerTest
 {
     private HmacSha256Signer $fixture;
@@ -31,71 +37,164 @@ final class HmacSha256SignerTest
         $this->fixture = new HmacSha256Signer();
     }
 
-    public function signProducesDeterministicSignature(): void
+    /**
+     * @return non-empty-array<non-empty-string, string>
+     */
+    private function sign(string $payload, string|WebhookSecrets $secret, int $timestamp, string $eventId, ?HmacSha256Signer $signer = null): array
     {
-        $a = $this->fixture->sign(payload: '{"id":1}', secret: 'secret', timestamp: self::TIMESTAMP, eventId: self::EVENT_ID);
-        $b = $this->fixture->sign(payload: '{"id":1}', secret: 'secret', timestamp: self::TIMESTAMP, eventId: self::EVENT_ID);
-
-        Assert::same($b->getValue(), $a->getValue());
-        Assert::same($a->getTimestamp(), self::TIMESTAMP);
+        return ($signer ?? $this->fixture)->sign(
+            event: new WebhookEvent(id: $eventId, type: 'order.created', payload: $payload, occurredAt: new DateTimeImmutable('@1')),
+            endpoint: new WebhookEndpoint(url: 'https://partner.example.com/webhook', secret: $secret),
+            at: new DateTimeImmutable('@' . $timestamp),
+        );
     }
 
-    public function signProducesHexString(): void
+    /**
+     * The first (current-secret) signature value of a signed delivery.
+     */
+    private function value(string $payload, string $secret, int $timestamp, string $eventId): string
     {
-        $sig = $this->fixture->sign(payload: '{}', secret: 'secret', timestamp: self::TIMESTAMP, eventId: self::EVENT_ID);
+        $header = HmacSignatureHeader::parse($this->sign($payload, $secret, $timestamp, $eventId)['X-Webhook-Signature']);
+        \assert($header instanceof \Rasuvaeff\Webhooks\HmacSignatureHeader);
 
-        Assert::true(preg_match('/^[0-9a-f]{64}$/', $sig->getValue()) === 1);
+        return $header->values[0];
     }
 
-    public function differentPayloadsProduceDifferentSignatures(): void
+    /**
+     * The wire format receivers already verify. This vector was taken from
+     * rasuvaeff/yii3-webhooks 3.0.0 and must never change.
+     */
+    public function theWireFormatIsTheOneReceiversAlreadyVerify(): void
     {
-        $a = $this->fixture->sign(payload: '{"id":1}', secret: 'secret', timestamp: self::TIMESTAMP, eventId: self::EVENT_ID);
-        $b = $this->fixture->sign(payload: '{"id":2}', secret: 'secret', timestamp: self::TIMESTAMP, eventId: self::EVENT_ID);
-
-        Assert::notSame($b->getValue(), $a->getValue());
-    }
-
-    public function differentSecretsProduceDifferentSignatures(): void
-    {
-        $a = $this->fixture->sign(payload: '{}', secret: 'secret-a', timestamp: self::TIMESTAMP, eventId: self::EVENT_ID);
-        $b = $this->fixture->sign(payload: '{}', secret: 'secret-b', timestamp: self::TIMESTAMP, eventId: self::EVENT_ID);
-
-        Assert::notSame($b->getValue(), $a->getValue());
-    }
-
-    public function differentTimestampsProduceDifferentSignatures(): void
-    {
-        $a = $this->fixture->sign(payload: '{}', secret: 'secret', timestamp: self::TIMESTAMP, eventId: self::EVENT_ID);
-        $b = $this->fixture->sign(payload: '{}', secret: 'secret', timestamp: self::TIMESTAMP + 1, eventId: self::EVENT_ID);
-
-        Assert::notSame($b->getValue(), $a->getValue());
-    }
-
-    public function differentEventIdsProduceDifferentSignatures(): void
-    {
-        $a = $this->fixture->sign(payload: '{}', secret: 'secret', timestamp: self::TIMESTAMP, eventId: 'evt-aaa');
-        $b = $this->fixture->sign(payload: '{}', secret: 'secret', timestamp: self::TIMESTAMP, eventId: 'evt-bbb');
-
-        Assert::notSame($b->getValue(), $a->getValue());
-    }
-
-    public function signatureIncludesTimestamp(): void
-    {
-        $sig = $this->fixture->sign(payload: '{}', secret: 'secret', timestamp: self::TIMESTAMP, eventId: self::EVENT_ID);
-
-        Assert::same($sig->getTimestamp(), self::TIMESTAMP);
+        Assert::same($this->sign('{"orderId":1}', 'whsec_test', 1717228800, 'evt_1'), [
+            'X-Webhook-Id' => 'evt_1',
+            'X-Webhook-Signature' => 't=1717228800,v1=889a3968d119ce3ce9e4c1267d227a029d9d7767e0dab0b188f51a59daa320f9',
+        ]);
     }
 
     public function knownSignatureValue(): void
     {
-        $sig = $this->fixture->sign(payload: '{}', secret: self::SECRET, timestamp: self::TIMESTAMP, eventId: self::EVENT_ID);
-        $expected = hash_hmac(
-            'sha256',
-            '10.' . self::EVENT_ID . '.' . self::TIMESTAMP . '.2.{}',
-            self::SECRET,
-        );
+        $expected = hash_hmac('sha256', '10.' . self::EVENT_ID . '.' . self::TIMESTAMP . '.2.{}', self::SECRET);
 
-        Assert::same($sig->getValue(), $expected);
+        Assert::same($this->value('{}', self::SECRET, self::TIMESTAMP, self::EVENT_ID), $expected);
+    }
+
+    public function differentPayloadsProduceDifferentSignatures(): void
+    {
+        Assert::notSame(
+            $this->value('{"a":2}', self::SECRET, self::TIMESTAMP, self::EVENT_ID),
+            $this->value('{"a":1}', self::SECRET, self::TIMESTAMP, self::EVENT_ID),
+        );
+    }
+
+    public function differentSecretsProduceDifferentSignatures(): void
+    {
+        Assert::notSame(
+            $this->value('{}', 'secret-b', self::TIMESTAMP, self::EVENT_ID),
+            $this->value('{}', 'secret-a', self::TIMESTAMP, self::EVENT_ID),
+        );
+    }
+
+    public function differentTimestampsProduceDifferentSignatures(): void
+    {
+        Assert::notSame(
+            $this->value('{}', self::SECRET, self::TIMESTAMP + 1, self::EVENT_ID),
+            $this->value('{}', self::SECRET, self::TIMESTAMP, self::EVENT_ID),
+        );
+    }
+
+    public function differentEventIdsProduceDifferentSignatures(): void
+    {
+        Assert::notSame(
+            $this->value('{}', self::SECRET, self::TIMESTAMP, 'evt-2'),
+            $this->value('{}', self::SECRET, self::TIMESTAMP, 'evt-1'),
+        );
+    }
+
+    public function severalSecretsProduceOneSignatureEachTheCurrentFirst(): void
+    {
+        $headers = $this->sign('{}', new WebhookSecrets('new-secret', 'old-secret', 'older-secret'), self::TIMESTAMP, self::EVENT_ID);
+
+        Assert::same(
+            $headers['X-Webhook-Signature'],
+            't=' . self::TIMESTAMP
+                . ',v1=' . $this->value('{}', 'new-secret', self::TIMESTAMP, self::EVENT_ID)
+                . ',v1=' . $this->value('{}', 'old-secret', self::TIMESTAMP, self::EVENT_ID)
+                . ',v1=' . $this->value('{}', 'older-secret', self::TIMESTAMP, self::EVENT_ID),
+        );
+    }
+
+    public function theHeaderNamesAreTheSignersToChoose(): void
+    {
+        $headers = $this->sign('{}', self::SECRET, self::TIMESTAMP, self::EVENT_ID, new HmacSha256Signer(signatureHeader: 'Acme-Signature', idHeader: 'Acme-Delivery'));
+
+        Assert::same(array_keys($headers), ['Acme-Delivery', 'Acme-Signature']);
+        Assert::same($headers['Acme-Delivery'], self::EVENT_ID);
+        Assert::same($headers['Acme-Signature'], 't=' . self::TIMESTAMP . ',v1=' . $this->value('{}', self::SECRET, self::TIMESTAMP, self::EVENT_ID));
+    }
+
+    #[DataProvider('invalidHeaderNameProvider')]
+    public function rejectsAHeaderNameThatIsNotAFieldName(string $name): void
+    {
+        $thrown = [];
+
+        foreach (['signatureHeader', 'idHeader'] as $parameter) {
+            try {
+                new HmacSha256Signer(...[$parameter => $name]);
+            } catch (InvalidArgumentException $e) {
+                $thrown[] = $e->getMessage();
+            }
+        }
+
+        Assert::same($thrown, array_fill(0, 2, \sprintf('Invalid header name "%s"', $name)));
+    }
+
+    public static function invalidHeaderNameProvider(): iterable
+    {
+        yield 'empty' => [''];
+        yield 'space' => ['X Webhook'];
+        yield 'colon' => ['X-Webhook:'];
+        yield 'line break (header injection)' => ["X-Webhook\r\nX-Evil"];
+        yield 'trailing newline' => ["X-Webhook\n"];
+        yield 'non-ascii' => ['X-Вебхук'];
+    }
+
+    public function rejectsTheSameNameForBothHeaders(): void
+    {
+        $thrown = null;
+
+        try {
+            new HmacSha256Signer(signatureHeader: 'X-Webhook', idHeader: 'x-webhook');
+        } catch (InvalidArgumentException $e) {
+            $thrown = $e;
+        }
+
+        Assert::same($thrown?->getMessage(), 'The signature header and the id header must differ');
+    }
+
+    #[DataProvider('nonPositiveTimestampProvider')]
+    public function rejectsAMomentAtOrBeforeTheEpoch(int $timestamp): void
+    {
+        $thrown = null;
+
+        try {
+            $this->sign('{}', self::SECRET, $timestamp, self::EVENT_ID);
+        } catch (InvalidArgumentException $e) {
+            $thrown = $e;
+        }
+
+        Assert::same($thrown?->getMessage(), 'Signature timestamp must be positive');
+    }
+
+    public static function nonPositiveTimestampProvider(): iterable
+    {
+        yield 'the epoch' => [0];
+        yield 'before the epoch' => [-1];
+    }
+
+    public function theFirstSecondAfterTheEpochIsSigned(): void
+    {
+        Assert::string($this->sign('{}', self::SECRET, 1, self::EVENT_ID)['X-Webhook-Signature'])->contains('t=1,v1=');
     }
 
     /**
@@ -108,20 +207,10 @@ final class HmacSha256SignerTest
      */
     public function shiftedFramingOfDottedEventIdNoLongerShareSignature(): void
     {
-        $original = $this->fixture->sign(
-            payload: '{"amount":100}',
-            secret: self::SECRET,
-            timestamp: 1755600300,
-            eventId: 'order.1755600000',
-        );
-        $shifted = $this->fixture->sign(
-            payload: '1755600300.{"amount":100}',
-            secret: self::SECRET,
-            timestamp: 1755600000,
-            eventId: 'order',
-        );
+        $original = $this->value('{"amount":100}', self::SECRET, 1755600300, 'order.1755600000');
+        $shifted = $this->value('1755600300.{"amount":100}', self::SECRET, 1755600000, 'order');
 
-        Assert::notSame($shifted->getValue(), $original->getValue());
+        Assert::notSame($shifted, $original);
 
         // ...and the retired canonicalisation really did collide on this pair
         $retired = static fn(string $eventId, int $timestamp, string $payload): string => hash_hmac(
@@ -146,20 +235,10 @@ final class HmacSha256SignerTest
     #[Property(runs: 200, timeoutMs: 500)]
     public function shiftedFramingNeverSharesSignature(string $prefix, int $digits, int $timestamp, string $payload): void
     {
-        $original = $this->fixture->sign(
-            payload: $payload,
-            secret: self::SECRET,
-            timestamp: $timestamp,
-            eventId: $prefix . '.' . $digits,
-        );
-        $shifted = $this->fixture->sign(
-            payload: $timestamp . '.' . $payload,
-            secret: self::SECRET,
-            timestamp: $digits,
-            eventId: $prefix,
-        );
+        $original = $this->value($payload, self::SECRET, $timestamp, $prefix . '.' . $digits);
+        $shifted = $this->value($timestamp . '.' . $payload, self::SECRET, $digits, $prefix);
 
-        Assert::notSame($shifted->getValue(), $original->getValue());
+        Assert::notSame($shifted, $original);
     }
 
     /** @return array<string, ArbitraryInterface> */
@@ -167,9 +246,9 @@ final class HmacSha256SignerTest
     {
         return [
             'prefix' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyz_-', minLength: 1, maxLength: 12),
-            // both land in a timestamp slot, and WebhookSignature rejects <= 0
-            'digits' => Gen::intPositive(),
-            'timestamp' => Gen::intPositive(),
+            // both land in a timestamp slot, which must be positive
+            'digits' => Gen::intBetween(1, 4_000_000_000),
+            'timestamp' => Gen::intBetween(1, 4_000_000_000),
             'payload' => Gen::stringAscii(),
         ];
     }
@@ -192,66 +271,37 @@ final class HmacSha256SignerTest
      * on this for `hash_equals()` verification.
      */
     #[Property(runs: 200)]
-    public function signIsDeterministicAcrossRepeatedCalls(string $payload, string $secret, int $timestamp, string $eventId): void
+    public function signIsDeterministicAndItsValueIsLowercaseHex(string $payload, string $secret, int $timestamp, string $eventId): void
     {
-        $a = $this->fixture->sign(payload: $payload, secret: $secret, timestamp: $timestamp, eventId: $eventId);
-        $b = $this->fixture->sign(payload: $payload, secret: $secret, timestamp: $timestamp, eventId: $eventId);
+        $first = $this->sign($payload, $secret, $timestamp, $eventId);
 
-        Assert::same($b->getValue(), $a->getValue());
-        Assert::same($b->getTimestamp(), $timestamp);
+        Assert::same($this->sign($payload, $secret, $timestamp, $eventId), $first);
+        Assert::same(preg_match('/^t=' . $timestamp . ',v1=[0-9a-f]{64}\z/', $first['X-Webhook-Signature']), 1);
+        Assert::same($first['X-Webhook-Id'], $eventId);
     }
 
     /** @return array<string, ArbitraryInterface> */
-    public static function signIsDeterministicAcrossRepeatedCallsGenerators(): array
+    public static function signIsDeterministicAndItsValueIsLowercaseHexGenerators(): array
     {
         return [
-            // payload: arbitrary ASCII — the signer treats it as opaque bytes
-            'payload' => Gen::stringAscii(),
-            // secret: non-empty ASCII; the signer does not validate it
-            'secret' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyz0123456789!@#$', minLength: 1, maxLength: 64),
-            // positive int — WebhookSignature rejects <= 0
-            'timestamp' => Gen::intPositive(),
-            'eventId' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyz0123456789-', minLength: 1, maxLength: 32),
+            'payload' => Gen::string(),
+            'secret' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !#$%&()*+,-./:;<=>?@[]^_{|}~', minLength: 1, maxLength: 48),
+            'timestamp' => Gen::intBetween(1, 4_000_000_000),
+            'eventId' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !#$%&()*+,-./:;<=>?@[]^_{|}~', minLength: 1, maxLength: 48),
         ];
     }
 
     /**
-     * The signature value is always a 64-char lowercase hex string — the
-     * exact format the README documents and the verifier's `hash_equals()`
-     * comparison depends on.
-     */
-    #[Property(runs: 200)]
-    public function signValueAlwaysMatches64CharLowercaseHex(string $payload, string $secret, int $timestamp, string $eventId): void
-    {
-        $sig = $this->fixture->sign(payload: $payload, secret: $secret, timestamp: $timestamp, eventId: $eventId);
-
-        Assert::true(preg_match('/^[0-9a-f]{64}\z/', $sig->getValue()) === 1);
-    }
-
-    /** @return array<string, ArbitraryInterface> */
-    public static function signValueAlwaysMatches64CharLowercaseHexGenerators(): array
-    {
-        return [
-            'payload' => Gen::stringAscii(),
-            'secret' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyz0123456789', minLength: 1, maxLength: 32),
-            'timestamp' => Gen::intPositive(),
-            'eventId' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyz0123456789-', minLength: 1, maxLength: 32),
-        ];
-    }
-
-    /**
-     * Any single-byte mutation of the payload changes the signature value —
-     * the canonical message includes the payload verbatim, so HMAC-SHA256's
-     * avalanche effect propagates. Catches a regression that re-encodes or
-     * truncates the payload before signing.
+     * Any change to the payload changes the signature: the receiver detects
+     * tampering by exactly this.
      */
     #[Property(runs: 100)]
-    public function signValueChangesWhenPayloadMutated(string $payload, string $secret, int $timestamp, string $eventId, string $suffix): void
+    public function signValueChangesWhenPayloadMutated(string $payload, string $suffix): void
     {
-        $base = $this->fixture->sign(payload: $payload, secret: $secret, timestamp: $timestamp, eventId: $eventId)->getValue();
-        $mutated = $this->fixture->sign(payload: $payload . $suffix, secret: $secret, timestamp: $timestamp, eventId: $eventId)->getValue();
-
-        Assert::notSame($mutated, $base);
+        Assert::notSame(
+            $this->value($payload . $suffix, self::SECRET, self::TIMESTAMP, self::EVENT_ID),
+            $this->value($payload, self::SECRET, self::TIMESTAMP, self::EVENT_ID),
+        );
     }
 
     /** @return array<string, ArbitraryInterface> */
@@ -259,11 +309,7 @@ final class HmacSha256SignerTest
     {
         return [
             'payload' => Gen::stringAscii(),
-            'secret' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyz', minLength: 1, maxLength: 32),
-            'timestamp' => Gen::intPositive(),
-            'eventId' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyz', minLength: 1, maxLength: 16),
-            // non-empty suffix ensures the mutated payload actually differs
-            'suffix' => Gen::stringFrom(alphabet: 'X', minLength: 1, maxLength: 4),
+            'suffix' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !#$%&()*+,-./:;<=>?@[]^_{|}~', minLength: 1, maxLength: 48),
         ];
     }
 }

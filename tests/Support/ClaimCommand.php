@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Rasuvaeff\Webhooks\Tests\Support;
 
 use Rasuvaeff\PropertyTesting\StateMachine\Command;
-use Rasuvaeff\Webhooks\ClaimingDeliveryStorage;
 use Rasuvaeff\Webhooks\WebhookDelivery;
 use Rasuvaeff\Webhooks\WebhookDeliveryStatus;
 use Rasuvaeff\Webhooks\WebhookRetryPolicy;
@@ -16,7 +15,7 @@ use Rasuvaeff\Webhooks\WebhookRetryPolicy;
  * The model ({@see ClaimState}) decides by arithmetic whether a claim is due;
  * the system under test ({@see ClaimHarness}) asks
  * {@see WebhookRetryPolicy::readyThresholds()} and
- * {@see ClaimingDeliveryStorage::claimReady()}. The postcondition compares the
+ * {@see WebhookDeliveryStorage::claimReady()}. The postcondition compares the
  * two, so the test cross-checks the storage against the policy rather than
  * against itself.
  */

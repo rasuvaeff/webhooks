@@ -7,7 +7,7 @@ namespace Rasuvaeff\Webhooks;
 use InvalidArgumentException;
 
 /**
- * Where a webhook is delivered, and the secret it is signed with.
+ * Where a webhook is delivered, and the secrets it is signed with.
  *
  * In any product that lets its users register endpoints the URL is
  * attacker-controlled input, so the constructor treats it as such: the scheme
@@ -39,7 +39,11 @@ final readonly class WebhookEndpoint
     /** `::ffff:0:0/96` — the same, in the form a dual-stack socket produces. */
     private const string IPV4_MAPPED_PREFIX = "\0\0\0\0\0\0\0\0\0\0\xff\xff";
 
+    private WebhookSecrets $secrets;
+
     /**
+     * @param string|WebhookSecrets $secret the signing secret, or — while a key
+     *        is being rotated — {@see WebhookSecrets} with the new one first
      * @param array<string, string> $headers Additional headers to include in delivery
      * @param bool $allowPrivateNetwork accept loopback/private/link-local hosts —
      *        for deliveries that are meant to stay inside the perimeter
@@ -47,7 +51,7 @@ final readonly class WebhookEndpoint
     public function __construct(
         private string $url,
         #[\SensitiveParameter]
-        private string $secret,
+        string|WebhookSecrets $secret,
         private array $headers = [],
         private bool $allowPrivateNetwork = false,
     ) {
@@ -88,6 +92,8 @@ final readonly class WebhookEndpoint
         if ($secret === '') {
             throw new InvalidArgumentException('Endpoint secret must not be empty');
         }
+
+        $this->secrets = $secret instanceof WebhookSecrets ? $secret : new WebhookSecrets($secret);
     }
 
     public function getUrl(): string
@@ -95,9 +101,9 @@ final readonly class WebhookEndpoint
         return $this->url;
     }
 
-    public function getSecret(): string
+    public function getSecrets(): WebhookSecrets
     {
-        return $this->secret;
+        return $this->secrets;
     }
 
     /**

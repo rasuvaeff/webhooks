@@ -10,20 +10,22 @@ Namespace: `Rasuvaeff\Webhooks`.
 
 Public API:
 - `WebhookEvent` — immutable event value object (id, type, payload, occurredAt)
-- `WebhookEndpoint` — target URL + secret + optional headers
-- `WebhookSignature` — HMAC signature (timestamp + value) with header serialization
-- `WebhookSigner` — signing interface
+- `WebhookEndpoint` — target URL + secrets + optional headers
+- `WebhookSecrets` — the current secret and the ones still accepted during a rotation
+- `WebhookSigner` — signing interface: `sign(event, endpoint, at)` returns request headers
 - `HmacSha256Signer` — HMAC-SHA256 implementation; signs the length-prefixed
   canonical message (see Invariants)
-- `WebhookVerifier` — inbound verification: timestamp tolerance + HMAC comparison
+- `WebhookVerifier` — verification interface: `verify(payload, headers, secrets)` returns `?VerifiedWebhook`
+- `HmacSha256Verifier` — verifies what `HmacSha256Signer` produces: timestamp tolerance + every `v1` against every secret
+- `VerifiedWebhook` — the signed event id and time
+- `HmacSignatureHeader` — `@internal`: the `t=…,v1=…` header and the canonical HMAC
 - `WebhookDelivery` — delivery attempt record (no secret stored; the endpoint
   URL it does store is still sensitive — see Invariants)
 - `WebhookDeliveryStatus` — enum: `Pending`, `Delivered`, `Failed`
-- `WebhookDeliveryStorage` — storage interface
-- `ClaimingDeliveryStorage` — optional storage interface: lease-based claiming
-- `InMemoryDeliveryStorage` — test implementation (implements both)
+- `WebhookDeliveryStorage` — storage interface, lease-based claiming included
+- `InMemoryDeliveryStorage` — test implementation
 - `WebhookRetryPolicy` — retry logic (maxAttempts, delaySeconds)
-- `WebhookDispatcher` — dispatcher interface
+- `WebhookDispatcher` — dispatcher interface: one attempt on a delivery the caller owns
 - `NonceStorage` — nonce storage interface
 - `InMemoryNonceStorage` — test implementation
 - `ReplayGuard` — checks and marks nonces, throws on duplicate
@@ -96,10 +98,9 @@ make release-check
   not one of them: `claimReady()` writes a lease while the delivery stays
   `Pending`, and a backend that flipped the status while claiming would put
   every claimed delivery outside the `Pending` the two terminal methods compare
-  against. With more than one worker the storage must implement
-  `ClaimingDeliveryStorage` — `findPending()` is not a fallback for one that
-  does not, because every worker gets the same batch; that case means one
-  worker. `claimReady()` must also hand out deliveries with
+  against. Workers take deliveries with `claimReady()` — `findPending()` is a
+  read for dashboards, because every worker gets the same batch.
+  `claimReady()` must also hand out deliveries with
   `attempts >= maxAttempts` — nothing else can terminate them.
   `markDelivered()`/`markFailed()` are a compare-and-set on `Pending`: the loser
   of a race must not overwrite the winner's outcome. **Claims are fenced (3.0,
@@ -128,9 +129,25 @@ make release-check
   verbatim, so `https://host/hook?token=…` is a receiver credential sitting in
   the delivery row. Anything logging a delivery must redact query and fragment;
   never re-add the "safe to log" phrasing that used to be here.
-- Signature header format: `t={timestamp},v1={hmac_hex}`.
+- Signature header format: `t={timestamp},v1={hmac_hex}`, with one more
+  `,v1={hmac_hex}` per additional secret (current secret first).
+- **The signer owns the wire format; nothing else may know it.** `sign()`
+  returns the request headers, `verify()` takes the request headers. Do not add
+  a method that exposes a "signature value" or a header name to the dispatcher:
+  that is exactly what made a second format (Standard Webhooks) a breaking
+  change in `yii3-webhooks`. A new format is a new `WebhookSigner` +
+  `WebhookVerifier` pair and must not touch the existing ones.
+- **`HmacSha256Signer` output with one secret is frozen.** Receivers in the
+  field verify it. `HmacSha256SignerTest::theWireFormatIsTheOneReceiversAlreadyVerify`
+  pins a vector taken from `yii3-webhooks` 3.0.0; a change that needs that test
+  edited is a wire break, whatever roave says.
+- **A verifier never throws on a bad request and does not say why it refused.**
+  Missing, repeated or malformed headers, a timestamp out of tolerance and a
+  wrong signature all return `null`. A repeated id or signature header is
+  refused rather than "first one wins".
+- **`dispatch()` must not create the delivery.** It records an attempt on the
+  one it is given; creating one inside made every retry a second record.
 - Signature comparison MUST use `hash_equals()` — never `===`.
-- `WebhookVerifier` returns `bool` — it does NOT throw on invalid signatures.
 - `NonceStorage::add()` must be atomic and return false on duplicate nonce;
   `ReplayGuard::accept()` throws `RuntimeException` when storage rejects it.
 - `WebhookDelivery::withAttempt(DateTimeImmutable, ?string)` increments attempts and

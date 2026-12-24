@@ -2,7 +2,7 @@
 name: rasuvaeff-webhooks
 description: >-
   Framework-agnostic HMAC-signed webhook infrastructure with rasuvaeff/webhooks —
-  HmacSha256Signer, WebhookVerifier, WebhookSignature, ReplayGuard,
+  HmacSha256Signer, HmacSha256Verifier, WebhookSecrets, ReplayGuard,
   WebhookDelivery, WebhookRetryPolicy. Use when writing, reviewing or debugging
   webhook signing, inbound signature verification, replay protection or
   delivery retries in a project that has this package installed, or when a
@@ -26,30 +26,24 @@ retry policy for webhooks. No HTTP client dependency — you implement
    package uses `hash_equals()` internally.
 
    ```php
-   $verifier->verify(payload: $rawBody, secret: $secret, signature: $sig, eventId: $id); // correct
-   hash_hmac('sha256', $payload, $secret) === $received;                                 // wrong: timing leak, wrong message
+   $verifier->verify(payload: $rawBody, headers: $request->getHeaders(), secrets: $secrets); // correct
+   hash_hmac('sha256', $payload, $secret) === $received;                                     // wrong: timing leak, wrong message
    ```
 
-   **The receiver must be able to verify this framing.** 1.x of this package
-   signed `"{eventId}.{timestamp}.{payload}"` without the length prefixes, and
-   the two are mutually unacceptable: a receiver on either version rejects the
-   other's signature outright. Before letting a sender go to 2.0, confirm every
-   receiver either runs 2.0 or accepts both framings for a window — a legacy
-   `WebhookSigner` plus a second `WebhookVerifier`, dropped once the sender has
-   been on 2.0 longer than the timestamp tolerance. `UPGRADE.md` in the package
-   has the legacy signer and the order. Receivers outside your control need
-   coordination and a date, not a rollout order. `roave/backward-compatibility-check`
-   passes this change — it compares the PHP API, not the bytes on the wire.
+   **Rotate a secret without downtime.** Give the endpoint
+   `new WebhookSecrets('new', 'old')`: the sender signs with both, and a
+   receiver verifying with `HmacSha256Verifier` accepts either. A receiver that
+   reads a single `v1` has to switch at the same moment as the sender.
 
 2. **Replay protection is mandatory on inbound endpoints.** A valid signature
    alone is replayable within the timestamp tolerance. Use the event ID from
-   the `X-Webhook-Id` header as the nonce: `ReplayGuard::accept($eventId)`
+   the verified webhook as the nonce: `ReplayGuard::accept($verified->eventId)`
    throws `RuntimeException` on a duplicate; `NonceStorage::add()` must be
    atomic and return `false` on duplicates.
 
 3. **Secrets never go in URLs or logs — and the endpoint URL counts as one.**
-   Transport the signature via the `X-Webhook-Signature: t={ts},v1={hex}` header
-   and the secret via config/DI. `WebhookDelivery` deliberately stores only
+   The signature travels in the headers the signer returns
+   (`X-Webhook-Signature: t={ts},v1={hex}` by default) and the secret comes from config/DI. `WebhookDelivery` deliberately stores only
    `endpointUrl` — never add the secret to it. That does **not** make a delivery
    safe to log as-is: `WebhookEndpoint` rejects credentials in the URL but
    accepts a query string, and stores the URL verbatim, so
@@ -71,18 +65,18 @@ retry policy for webhooks. No HTTP client dependency — you implement
    defaults do none of it: use `rasuvaeff/pinned-http-client` as the PSR-18 client
    (`examples/dispatcher.php`) and write only fixed text to `lastError`.
 
-5. **More than one delivery worker => claim, do not poll.** `findPending()`
-   hands the same deliveries to every worker and ignores backoff, so it is not a
-   fallback: `instanceof ClaimingDeliveryStorage ? claimReady() : findPending()`
-   silently delivers every webhook once per worker. Throw instead, and run a
-   single worker against a storage that cannot claim. Mark or `releaseClaim()`
-   everything `claimReady()` returned. `save()` never changes the status of a
+5. **Workers claim, they do not poll.** `findPending()` hands the same
+   deliveries to every worker and ignores backoff; a worker takes its batch
+   with `claimReady()`. Pass each claimed delivery to
+   `dispatch($event, $endpoint, $claimed)` — the dispatcher records the attempt
+   on that record; never create a new `WebhookDelivery` for a retry. Mark or
+   `releaseClaim()` everything `claimReady()` returned. `save()` never changes the status of a
    delivery that already exists, and neither does a claim — only
    `markDelivered()`/`markFailed()` write a status, which is what stops a stale
    copy from resurrecting a finished delivery.
 
-6. **`WebhookVerifier::verify()` returns `bool` — it does not throw.**
-   Reject the request yourself on `false`. Timestamp tolerance
+6. **`WebhookVerifier::verify()` returns `?VerifiedWebhook` — it does not throw.**
+   Reject the request yourself on `null`; do not try to tell the reasons apart. Timestamp tolerance
    (`toleranceSeconds`, default in examples 300) bounds the replay window.
 
 7. **Pass the domain event's id to `WebhookEvent::create(id: ...)`.** That id
@@ -99,23 +93,21 @@ retry policy for webhooks. No HTTP client dependency — you implement
 ## Canonical usage
 
 ```php
-use Rasuvaeff\Webhooks\{HmacSha256Signer, WebhookSignature, WebhookVerifier};
+use Rasuvaeff\Webhooks\{HmacSha256Signer, HmacSha256Verifier, WebhookSecrets};
 
-// Outbound: sign, then send X-Webhook-Id + X-Webhook-Signature headers
-$signer = new HmacSha256Signer();
-$signature = $signer->sign(
-    payload: $event->getPayload(),
-    secret: $endpoint->getSecret(),
-    timestamp: $clock->now()->getTimestamp(),
-    eventId: $event->getId(),
-);
-$header = $signature->toHeaderValue(); // "t=1717228800,v1=<hex>"
+// Outbound: the signer returns the headers to send; the body is $event->getPayload()
+$headers = (new HmacSha256Signer())->sign(event: $event, endpoint: $endpoint, at: $clock->now());
+// ['X-Webhook-Id' => '<event id>', 'X-Webhook-Signature' => 't=1717228800,v1=<hex>']
 
-// Inbound: verify raw body, then guard against replay
-$verifier = new WebhookVerifier(signer: $signer, clock: $clock, toleranceSeconds: 300);
-$sig = WebhookSignature::fromHeaderValue($request->getHeaderLine('X-Webhook-Signature'));
-$eventId = $request->getHeaderLine('X-Webhook-Id');
-$valid = $verifier->verify(payload: $body, secret: $secret, signature: $sig, eventId: $eventId);
+// Inbound: verify the raw body and the headers as they came, then guard against replay
+$verifier = new HmacSha256Verifier(clock: $clock, toleranceSeconds: 300);
+$verified = $verifier->verify(payload: $rawBody, headers: $request->getHeaders(), secrets: new WebhookSecrets($secret));
+
+if ($verified === null) {
+    // reject: 401
+}
+
+$guard->accept($verified->eventId);
 ```
 
 ## Full API

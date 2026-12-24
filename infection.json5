@@ -8,6 +8,7 @@
         "summary": "build/infection-summary.log"
     },
     "testFramework": "testo",
+    "testFrameworkOptions": "--suite=Unit",
     // Measured 2026-11-01 with --with-uncovered: 310 mutants, 21 ignored, overall MSI 99%.
     // One survivor is equivalent: removing the `return true` for a missing last-attempt
     // time in InMemoryDeliveryStorage::isReady() falls through to

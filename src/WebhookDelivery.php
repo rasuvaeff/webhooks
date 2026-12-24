@@ -14,7 +14,7 @@ final readonly class WebhookDelivery
 {
     /**
      * @param ?string $claimToken the lease this copy was handed out under, set by
-     *                            {@see ClaimingDeliveryStorage::claimReady()};
+     *                            {@see WebhookDeliveryStorage::claimReady()};
      *                            null for a copy that was not claimed. A storage
      *                            applies a write of a claimed copy only while that
      *                            lease is still the delivery's current one
@@ -155,7 +155,7 @@ final readonly class WebhookDelivery
     }
 
     /**
-     * For a {@see ClaimingDeliveryStorage} implementation: stamps the copy it
+     * For a {@see WebhookDeliveryStorage} implementation: stamps the copy it
      * hands out with the token of the lease it just wrote, or strips it (null)
      * from the copy it keeps.
      */

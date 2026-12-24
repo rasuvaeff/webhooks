@@ -96,7 +96,7 @@ final readonly class WebhookRetryPolicy
      * @return array<int, DateTimeImmutable> attempt count => latest
      *         `lastAttemptAt` that is ready at $now
      *
-     * @see ClaimingDeliveryStorage::claimReady()
+     * @see WebhookDeliveryStorage::claimReady()
      */
     public function readyThresholds(DateTimeImmutable $now): array
     {

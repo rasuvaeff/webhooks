@@ -15,6 +15,7 @@ use Rasuvaeff\PinnedHttpClient\Resolver;
 use Rasuvaeff\PinnedHttpClient\TransferFailed;
 use Rasuvaeff\Webhooks\Examples\HttpWebhookDispatcher;
 use Rasuvaeff\Webhooks\HmacSha256Signer;
+use Rasuvaeff\Webhooks\WebhookDelivery;
 use Rasuvaeff\Webhooks\WebhookDeliveryStatus;
 use Rasuvaeff\Webhooks\WebhookEndpoint;
 use Rasuvaeff\Webhooks\WebhookEvent;
@@ -27,7 +28,7 @@ use Testo\Test;
 #[Covers(HttpWebhookDispatcher::class)]
 final class HttpWebhookDispatcherTest
 {
-    private function dispatch(ClientInterface $client): \Rasuvaeff\Webhooks\WebhookDelivery
+    private function dispatch(ClientInterface $client, ?WebhookDelivery $delivery = null): WebhookDelivery
     {
         $factory = new HttpFactory();
         $dispatcher = new HttpWebhookDispatcher($client, $factory, $factory, new HmacSha256Signer(), new class implements ClockInterface {
@@ -38,10 +39,14 @@ final class HttpWebhookDispatcherTest
             }
         });
 
-        return $dispatcher->dispatch(
-            WebhookEvent::create(type: 'order.created', payload: '{"orderId":42}'),
-            new WebhookEndpoint(url: 'https://partner.example.com/webhook', secret: 'whsec_test_secret'),
+        $event = WebhookEvent::create(type: 'order.created', payload: '{"orderId":42}', id: 'evt-1');
+        $endpoint = new WebhookEndpoint(
+            url: 'https://partner.example.com/webhook',
+            secret: 'whsec_test_secret',
+            headers: ['X-Tenant' => 'acme', 'X-Webhook-Id' => 'spoofed'],
         );
+
+        return $dispatcher->dispatch($event, $endpoint, $delivery ?? WebhookDelivery::create(event: $event, endpoint: $endpoint, id: 'delivery-1'));
     }
 
     /**
@@ -148,7 +153,37 @@ final class HttpWebhookDispatcherTest
         $request = $seen['request'];
         Assert::same($request->getMethod(), 'POST');
         Assert::same($request->getHeaderLine('X-Webhook-Event'), 'order.created');
-        Assert::true($request->hasHeader('X-Webhook-Signature'));
+        Assert::same($request->getHeaderLine('X-Tenant'), 'acme');
+        // the signer's headers win over the endpoint's own
+        Assert::same($request->getHeaderLine('X-Webhook-Id'), 'evt-1');
+        Assert::same(
+            $request->getHeaderLine('X-Webhook-Signature'),
+            't=1767225600,v1=' . hash_hmac('sha256', '5.evt-1.1767225600.14.{"orderId":42}', 'whsec_test_secret'),
+        );
         Assert::same((string) $request->getBody(), '{"orderId":42}');
+    }
+
+    public function theAttemptIsRecordedOnTheDeliveryItWasGiven(): void
+    {
+        $client = new class implements ClientInterface {
+            public function sendRequest(RequestInterface $request): ResponseInterface
+            {
+                return new Response(503);
+            }
+        };
+        $event = WebhookEvent::create(type: 'order.created', payload: '{"orderId":42}', id: 'evt-1');
+        $endpoint = new WebhookEndpoint(url: 'https://partner.example.com/webhook', secret: 'whsec_test_secret');
+        $claimed = WebhookDelivery::create(event: $event, endpoint: $endpoint, id: 'delivery-7')
+            ->withAttempt(at: new \DateTimeImmutable('2025-12-31 23:00:00 UTC'), error: 'HTTP 502')
+            ->withClaimToken('lease-1');
+
+        $delivery = $this->dispatch($client, $claimed);
+
+        // a retry is a second attempt on the same delivery, not a second delivery
+        Assert::same($delivery->getId(), 'delivery-7');
+        Assert::same($delivery->getClaimToken(), 'lease-1');
+        Assert::same($delivery->getAttempts(), 2);
+        Assert::same($delivery->getLastError(), 'HTTP 503');
+        Assert::same($delivery->getStatus(), WebhookDeliveryStatus::Pending);
     }
 }

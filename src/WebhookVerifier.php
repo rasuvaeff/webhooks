@@ -4,39 +4,36 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Webhooks;
 
-use InvalidArgumentException;
-use Psr\Clock\ClockInterface;
-
 /**
+ * Checks an incoming webhook against the secrets of its sender.
+ *
+ * The receiving half of a {@see WebhookSigner}: it knows the same wire format,
+ * so it takes the request headers as they came and finds its own in them.
+ *
  * @api
  */
-final readonly class WebhookVerifier
+interface WebhookVerifier
 {
-    public function __construct(
-        private WebhookSigner $signer,
-        private ClockInterface $clock,
-        private int $toleranceSeconds = 300,
-    ) {
-        if ($toleranceSeconds < 0) {
-            throw new InvalidArgumentException('Tolerance seconds must be non-negative');
-        }
-    }
-
+    /**
+     * Null when the webhook must not be trusted — a header is missing, repeated
+     * or malformed, the timestamp is outside the tolerance, or no signature
+     * matches any secret. The reasons are deliberately not told apart: a
+     * receiver answers all of them the same way, and the difference is of use
+     * only to whoever is forging the request.
+     *
+     * A verified webhook can still be a replay of a genuine one inside the
+     * tolerance window: pass {@see VerifiedWebhook::$eventId} to
+     * {@see ReplayGuard}.
+     *
+     * @param string $payload the raw request body, byte for byte — not a
+     *                        re-encoded copy of the decoded JSON
+     * @param array<array-key, string|list<string>> $headers the request headers,
+     *        as `$request->getHeaders()` of PSR-7 returns them or as a plain
+     *        name => value map; names are matched case-insensitively
+     */
     public function verify(
         string $payload,
-        #[\SensitiveParameter]
-        string $secret,
-        WebhookSignature $signature,
-        string $eventId,
-    ): bool {
-        $age = abs($this->clock->now()->getTimestamp() - $signature->getTimestamp());
-
-        if ($age > $this->toleranceSeconds) {
-            return false;
-        }
-
-        $expected = $this->signer->sign($payload, $secret, $signature->getTimestamp(), $eventId);
-
-        return hash_equals($expected->getValue(), $signature->getValue());
-    }
+        array $headers,
+        WebhookSecrets $secrets,
+    ): ?VerifiedWebhook;
 }

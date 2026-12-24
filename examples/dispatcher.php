@@ -26,6 +26,7 @@ use Rasuvaeff\PinnedHttpClient\PinnedClient;
 use Rasuvaeff\PinnedHttpClient\Resolver;
 use Rasuvaeff\Webhooks\Examples\HttpWebhookDispatcher;
 use Rasuvaeff\Webhooks\HmacSha256Signer;
+use Rasuvaeff\Webhooks\WebhookDelivery;
 use Rasuvaeff\Webhooks\WebhookEndpoint;
 use Rasuvaeff\Webhooks\WebhookEvent;
 
@@ -60,6 +61,8 @@ $dispatcher = new HttpWebhookDispatcher(
 $event = WebhookEvent::create(type: 'order.created', payload: json_encode(['orderId' => 42], JSON_THROW_ON_ERROR));
 $endpoint = new WebhookEndpoint(url: 'https://partner.example.com/webhook', secret: 'whsec_test_secret');
 
-$delivery = $dispatcher->dispatch($event, $endpoint);
+// The record of the delivery is the caller's: a first attempt creates one, a
+// retry passes the one it claimed from the storage.
+$delivery = $dispatcher->dispatch($event, $endpoint, WebhookDelivery::create(event: $event, endpoint: $endpoint));
 echo "Status: {$delivery->getStatus()->value}, Attempts: {$delivery->getAttempts()}\n";
 echo 'Last error: ' . ($delivery->getLastError() ?? 'none') . "\n";

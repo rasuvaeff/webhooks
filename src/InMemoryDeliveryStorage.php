@@ -15,7 +15,7 @@ use Traversable;
  *
  * @implements IteratorAggregate<string, WebhookDelivery>
  */
-final class InMemoryDeliveryStorage implements ClaimingDeliveryStorage, IteratorAggregate, Countable
+final class InMemoryDeliveryStorage implements WebhookDeliveryStorage, IteratorAggregate, Countable
 {
     /** @var array<string, WebhookDelivery> */
     private array $deliveries = [];
@@ -194,7 +194,7 @@ final class InMemoryDeliveryStorage implements ClaimingDeliveryStorage, Iterator
 
     /**
      * The same predicate a database backend expresses as SQL — see
-     * {@see ClaimingDeliveryStorage::claimReady()} for why an exhausted
+     * {@see WebhookDeliveryStorage::claimReady()} for why an exhausted
      * delivery counts as ready.
      *
      * @param array<int, DateTimeImmutable> $readyThresholds ascending by key

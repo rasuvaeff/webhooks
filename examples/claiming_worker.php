@@ -6,14 +6,13 @@ declare(strict_types=1);
  * Example: two workers polling one storage.
  *
  * findPending() hands the same deliveries to everyone who asks, so with more
- * than one worker the receiver gets the same event twice. A storage that
- * implements ClaimingDeliveryStorage leases each delivery to exactly one
- * worker, and skips the ones still waiting out their backoff.
+ * than one worker the receiver gets the same event twice. claimReady() leases
+ * each delivery to exactly one worker, and skips the ones still waiting out
+ * their backoff.
  */
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Rasuvaeff\Webhooks\ClaimingDeliveryStorage;
 use Rasuvaeff\Webhooks\InMemoryDeliveryStorage;
 use Rasuvaeff\Webhooks\WebhookDelivery;
 use Rasuvaeff\Webhooks\WebhookDeliveryStorage;
@@ -43,31 +42,18 @@ $storage->save(WebhookDelivery::create(
 )->withAttempt(at: $now->modify('-2 seconds'), error: 'HTTP 503'));
 
 /**
- * What a worker iteration looks like.
- *
- * There is deliberately no fallback to findPending() here: it hands the same
- * deliveries to every worker polling the storage, so falling back would turn a
- * missing capability into duplicate deliveries nobody notices. A storage that
- * cannot claim means run one worker — see examples/delivery_tracking.php.
+ * What a worker iteration looks like: claimReady(), never findPending() — the
+ * plain read hands the same deliveries to every worker polling the storage.
  *
  * @return list<WebhookDelivery>
  */
-$poll = static function (WebhookDeliveryStorage $storage, DateTimeImmutable $now) use ($policy): array {
-    if (!$storage instanceof ClaimingDeliveryStorage) {
-        throw new RuntimeException(sprintf(
-            '%s cannot claim deliveries; running more than one worker on it delivers every webhook twice',
-            $storage::class,
-        ));
-    }
-
-    return $storage->claimReady(
-        now: $now,
-        readyThresholds: $policy->readyThresholds($now),
-        maxAttempts: $policy->getMaxAttempts(),
-        leaseSeconds: 300,
-        limit: 100,
-    );
-};
+$poll = static fn(WebhookDeliveryStorage $storage, DateTimeImmutable $now): array => $storage->claimReady(
+    now: $now,
+    readyThresholds: $policy->readyThresholds($now),
+    maxAttempts: $policy->getMaxAttempts(),
+    leaseSeconds: 300,
+    limit: 100,
+);
 
 $first = $poll($storage, $now);
 $second = $poll($storage, $now);

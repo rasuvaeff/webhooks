@@ -48,19 +48,26 @@ $event = WebhookEvent::create(
     payload: json_encode(['orderId' => 42]),
 );
 
-$timestamp = $clock->now()->getTimestamp();
-$signature = $signer->sign(
-    payload: $event->getPayload(),
-    secret: $endpoint->getSecret(),
-    timestamp: $timestamp,
-    eventId: $event->getId(),
-);
+$headers = $signer->sign(event: $event, endpoint: $endpoint, at: $clock->now());
+// [
+//     'X-Webhook-Id' => '<event id>',
+//     'X-Webhook-Signature' => 't=1717228800,v1=<hmac hex>',
+// ]
 
-// Add to outgoing request:
-// X-Webhook-Id: <event_id>
-// X-Webhook-Signature: t=1717228800,v1=<hmac_hex>
-$header = $signature->toHeaderValue();
+foreach ($headers as $name => $value) {
+    $request = $request->withHeader($name, $value);
+}
+// the body is exactly $event->getPayload(): the signature covers those bytes
 ```
+
+Формат на проводе — включая имена заголовков — принадлежит подписчику, а
+dispatcher переносит на запрос то, что тот вернул. Сменить формат значит
+заменить подписчик на одной стороне и проверяющий на другой; больше о формате
+не знает никто. Имена заголовков `HmacSha256Signer` задаются аргументами
+конструктора (`signatureHeader`, `idHeader`), значения по умолчанию показаны
+выше.
+
+Повторная отправка подписывается заново, временем этой попытки.
 
 ### Идентификаторы событий
 
@@ -109,35 +116,65 @@ final readonly class EventFactory
 ### Верификация входящего webhook-а
 
 ```php
-use Rasuvaeff\Webhooks\HmacSha256Signer;
-use Rasuvaeff\Webhooks\WebhookSignature;
-use Rasuvaeff\Webhooks\WebhookVerifier;
+use Rasuvaeff\Webhooks\HmacSha256Verifier;
+use Rasuvaeff\Webhooks\WebhookSecrets;
 
-$verifier = new WebhookVerifier(
-    signer: new HmacSha256Signer(),
-    clock: $clock,
-    toleranceSeconds: 300,
+$verifier = new HmacSha256Verifier(clock: $clock, toleranceSeconds: 300);
+
+$verified = $verifier->verify(
+    payload: (string) $request->getBody(),   // the raw body, not re-encoded JSON
+    headers: $request->getHeaders(),         // PSR-7, or a plain name => value map
+    secrets: new WebhookSecrets('whsec_...'),
 );
 
-$signature = WebhookSignature::fromHeaderValue(
-    $request->getHeaderLine('X-Webhook-Signature'),
-);
+if ($verified === null) {
+    // 401: a header is missing, repeated or malformed, the timestamp is outside
+    // the tolerance, or no signature matches
+}
 
-$eventId = $request->getHeaderLine('X-Webhook-Id');
-
-$valid = $verifier->verify(
-    payload: (string) $request->getBody(),
-    secret: 'whsec_...',
-    signature: $signature,
-    eventId: $eventId,
-);
+$verified->eventId;  // covered by the signature
+$verified->signedAt; // DateTimeImmutable
 ```
+
+Проверяющий сам находит свои заголовки, имена сравниваются без учёта регистра.
+Заголовок, присланный дважды, отклоняется: два id или две подписи в одном
+запросе — не тот выбор, который получатель должен делать за отправителя.
+Причины отказа намеренно не различаются: получатель отвечает на них одинаково,
+а разница полезна только тому, кто подделывает запрос.
+
+### Смена секрета
+
+У эндпоинта может быть несколько секретов сразу: сначала текущий, затем те,
+что ещё принимаются:
+
+```php
+use Rasuvaeff\Webhooks\WebhookSecrets;
+
+// sender: sign with the new secret and the old one
+$endpoint = new WebhookEndpoint(url: $url, secret: new WebhookSecrets('whsec_new', 'whsec_old'));
+// X-Webhook-Signature: t=1717228800,v1=<made with whsec_new>,v1=<made with whsec_old>
+
+// receiver: accept either
+$verified = $verifier->verify($body, $headers, new WebhookSecrets('whsec_new', 'whsec_old'));
+```
+
+Отправитель кладёт в заголовок по одному `v1` на секрет, а
+`HmacSha256Verifier` сравнивает каждый `v1` с каждым переданным ему секретом,
+поэтому стороны переходят на новый секрет каждая в своё время:
+
+1. отправитель ставит новый секрет перед старым;
+2. получатель переходит на новый секрет (или принимает оба);
+3. отправитель убирает старый секрет.
+
+Получатель, читающий один `v1`, — `rasuvaeff/yii3-webhooks` 3.x и старше брал
+последний — на шаге 1 проверяет только по старому секрету и перестаёт
+работать, как только перейдёт на новый. С таким получателем меняйте секрет на
+обеих сторонах одновременно.
 
 ### Защита от replay
 
-Используйте id события (из заголовка `X-Webhook-Id`) как nonce — он однозначно
-идентифицирует доставку и позволяет обнаруживать replay независимо от
-верификации подписи.
+Проверенный webhook всё ещё может быть повтором настоящего внутри окна допуска.
+Id события покрыт подписью, поэтому используйте его как nonce:
 
 ```php
 use Rasuvaeff\Webhooks\InMemoryNonceStorage;
@@ -145,9 +182,8 @@ use Rasuvaeff\Webhooks\ReplayGuard;
 
 $guard = new ReplayGuard(new InMemoryNonceStorage());
 
-// $eventId = $request->getHeaderLine('X-Webhook-Id');
-if ($valid) {
-    $guard->accept($eventId); // throws RuntimeException if already seen
+if ($verified !== null) {
+    $guard->accept($verified->eventId); // throws RuntimeException if already seen
     // process the webhook...
 }
 ```
@@ -177,28 +213,10 @@ if ($policy->isReadyForRetry($delivery, $clock->now())) {
 
 ### Доставка несколькими worker-ами
 
-`findPending()` отдаёт одни и те же доставки каждому, кто спросил, и ничего не
-знает про backoff: два worker-а доставят одно событие дважды, а бэклог доставок,
-ждущих backoff, забивает каждую выборку — готовые доставки за пределами лимита
-голодают. Storage, реализующий `ClaimingDeliveryStorage`, закрывает и то, и
-другое:
+`findPending()` отдаёт одни и те же доставки каждому worker-у и ничего не знает о backoff: два worker-а доставят одно событие дважды, а очередь доставок, пережидающих backoff, заполнит каждый батч, пока готовые ждут за ней. Worker-ы берут доставки через `claimReady()`:
 
 ```php
-use Rasuvaeff\Webhooks\ClaimingDeliveryStorage;
-
 $now = $clock->now();
-
-if (!$storage instanceof ClaimingDeliveryStorage) {
-    // Безопасного fallback-а здесь нет. findPending() отдаст эту же пачку
-    // каждому другому worker-у, и каждый её отправит POST-ом. Storage без
-    // захвата — это ошибка конфигурации для такого worker-а, а не деградация.
-    // Либо один worker (см. «Отслеживание доставок» выше), либо storage,
-    // умеющий захватывать.
-    throw new \RuntimeException(sprintf(
-        '%s cannot claim deliveries; running more than one worker on it delivers every webhook twice',
-        $storage::class,
-    ));
-}
 
 $batch = $storage->claimReady(
     now: $now,
@@ -208,40 +226,31 @@ $batch = $storage->claimReady(
     limit: 100,
 );
 
-foreach ($batch as $delivery) {
-    // ... доставили, затем вывели из захвата:
-    // $storage->markDelivered($delivery->withAttempt($now));
-    // $storage->markFailed($delivery->withAttempt($now, error: $error));
-    // либо, при повторяемой ошибке:
-    //   $storage->save($delivery->withAttempt($now, error: $error));
-    //   $storage->releaseClaim($delivery);
+foreach ($batch as $claimed) {
+    // $event and $endpoint: looked up by $claimed->getEventId() / getEndpointUrl()
+    $delivery = $dispatcher->dispatch($event, $endpoint, $claimed);
+
+    if ($delivery->getStatus() === WebhookDeliveryStatus::Delivered) {
+        $storage->markDelivered($delivery);
+    } elseif (!$policy->shouldRetry($delivery)) {
+        $storage->markFailed($delivery);
+    } else {
+        $storage->save($delivery);         // the attempt and its error
+        $storage->releaseClaim($delivery); // claimable again once the backoff allows
+    }
 }
 ```
 
-`leaseSeconds` обязан переживать самую медленную попытку доставки: lease,
-истёкший, пока worker ещё доставляет, позволит второму worker-у захватить ту же
-доставку, и получатель получит её дважды. Этим дублем overrun и ограничивается:
-каждая захваченная копия несёт токен своего lease, и после того как доставку
-захватил другой worker, `save()`, `markDelivered()`, `markFailed()` и
-`releaseClaim()` опоздавшего отбрасываются — он не может ни снять lease нового
-держателя, ни откатить счётчик попыток. Передавайте в эти вызовы захваченную
-копию (или её `withAttempt()`), сохраняйте перед тем, как отпустить, и каждую
-захваченную доставку нужно пометить или отпустить — иначе она ждёт истечения
-всего lease.
+`dispatch()` записывает попытку на той доставке, которую получил, — захваченной, — поэтому повтор становится второй попыткой той же записи, а не второй записью. Токен захвата переходит с ней через `withAttempt()` и `withStatus()`.
 
-`WebhookDelivery` несёт id события, его тип и адрес назначения — но не payload и
-не способ добраться до секрета endpoint-а. Разделение осознанное: payload'ы
-большие, а секретам незачем лежать рядом с таблицей, которую опрашивают ради
-статуса доставки. Следствие: worker, переживший рестарт, обязан сделать два
-собственных запроса, и оба — на пачку, а не на каждую доставку:
+`leaseSeconds` должен быть больше самой долгой попытки доставки: если захват истечёт, пока worker ещё доставляет, второй worker возьмёт ту же доставку и получатель увидит её дважды. Этим дубликатом цена и ограничивается: каждая захваченная копия несёт токен своего захвата, и когда доставку взял другой worker, `save()`, `markDelivered()`, `markFailed()` и `releaseClaim()` опоздавшего отбрасываются — он не может ни снять чужой захват, ни откатить счётчик попыток. Сохраняйте перед освобождением, и каждую захваченную доставку нужно пометить или освободить, иначе она будет ждать весь срок захвата.
 
-- **payload'ы** — из собственного хранилища событий, по списку `getEventId()`;
-- **endpoint'ы** — оттуда, где хранятся регистрации, по `getEndpointUrl()`;
-  именно там лежат секрет и дополнительные заголовки.
+`WebhookDelivery` несёт id события, его тип и адрес — но не payload и не секрет эндпоинта. Это сделано намеренно: payload-ы большие, а секретам не место рядом с таблицей, которую читают ради статуса доставки. Поэтому worker-у нужны две собственные выборки, и обе лучше делать на батч, а не на доставку:
 
-`examples/delivery_tracking.php` ретраит объекты, ещё живые в памяти, — на это
-настоящий worker полагаться не может; форму пачки показывает
-`examples/claiming_worker.php`.
+- **payload-ы** — из вашего хранилища событий, по списку значений `getEventId()`;
+- **эндпоинты** — оттуда, где вы храните регистрации, по `getEndpointUrl()`: там лежат секреты и дополнительные заголовки.
+
+`examples/delivery_tracking.php` повторяет объекты, ещё живые в памяти, на что настоящий worker рассчитывать не может; форму батча показывает `examples/claiming_worker.php`.
 
 ## API-справочник
 
@@ -259,9 +268,9 @@ foreach ($batch as $delivery) {
 
 | Метод | Описание |
 |---|---|
-| `__construct(url, secret, headers?, allowPrivateNetwork?)` | Схема http/https, непустой host, без credentials в URL, непустой secret |
+| `__construct(url, secret, headers?, allowPrivateNetwork?)` | Схема http/https, непустой host, без credentials в URL. `secret` — непустая строка или `WebhookSecrets` |
 | `getUrl()` | URL эндпоинта |
-| `getSecret()` | Shared secret (не сохраняется в delivery) |
+| `getSecrets()` | `WebhookSecrets` (не сохраняется в delivery) |
 | `getHeaders()` | Дополнительные заголовки запроса |
 | `allowsPrivateNetwork()` | Разрешено ли этому эндпоинту смотреть внутрь периметра |
 
@@ -279,57 +288,60 @@ Host сравнивается так, как его видит резолвер:
 принимаются, а `getUrl()` возвращает ровно то, что передали: нормализация нужна
 только проверкам и никогда не трогает сохранённый URL.
 
-### WebhookSignature
+### WebhookSecrets
+
+Секреты, которыми подписывает эндпоинт: сначала текущий, затем те, что ещё принимаются во время смены. Повторы отбрасываются; `var_dump()` показывает количество, а не значения.
 
 | Метод | Описание |
 |---|---|
-| `__construct(timestamp, value)` | Положительный timestamp, непустое value |
-| `fromHeaderValue(header)` | Разбирает формат `t=...,v1=...` |
-| `toHeaderValue()` | Сериализует в формат `t=...,v1=...` |
-| `getTimestamp()` | Unix timestamp |
-| `getValue()` | Hex-строка HMAC |
+| `__construct(current, ...previous)` | Каждый секрет должен быть непустым |
+| `current()` | Секрет, которым делаются новые подписи |
+| `all()` | Все секреты, текущий первым |
 
 ### WebhookSigner
 
-Интерфейс реализаций исходящей подписи. Кастомные signer-ы обязаны подписывать
-ровно байты payload-а и возвращать `WebhookSignature`.
+Интерфейс реализаций исходящей подписи. Подписчик подписывает ровно байты payload-а и возвращает заголовки запроса, которые несут результат.
 
 | Метод | Описание |
 |---|---|
-| `sign(payload, secret, timestamp, eventId)` | Возвращает `WebhookSignature` |
+| `sign(event, endpoint, at)` | Возвращает `array<имя заголовка, значение>` |
 
 ### HmacSha256Signer
 
-Подписывает `"{len(eventId)}.{eventId}.{timestamp}.{len(payload)}.{payload}"`
-секретом через HMAC-SHA256. `payload` — это исходная строка HTTP-тела, а не
-пересериализованное JSON-значение.
+Подписывает `"{len(eventId)}.{eventId}.{timestamp}.{len(payload)}.{payload}"` через HMAC-SHA256 и возвращает `X-Webhook-Id: <id события>` и `X-Webhook-Signature: t=<unix-время>,v1=<hex>`, по одному `v1` на каждый секрет эндпоинта. `payload` — точная строка тела HTTP, а не перекодированный JSON.
 
-Длина-префиксы и делают сообщение каноническим: `.` допустима внутри eventId,
-поэтому без них одна подписанная строка разбирается на несколько разных троек
-(eventId, timestamp, payload), и перехваченную доставку можно пересобрать под
-той же подписью.
+Префиксы длины делают сообщение каноническим: `.` допустима внутри id события, и без них одна подписанная строка разбиралась бы в несколько разных троек (eventId, timestamp, payload), а перехваченную доставку можно было бы пересобрать под той же подписью.
 
-> **Апгрейд с 1.x: байты подписи изменились.** 1.x подписывала
-> `"{eventId}.{timestamp}.{payload}"`. Получатель на 1.x отвергнет подпись 2.0,
-> получатель на 2.0 отвергнет подпись 1.x — поэтому никакой порядок выкатки не
-> убирает разрыв: получателю нужно окно, в котором он принимает оба формата.
-> В [UPGRADE.md](UPGRADE.md) — legacy-`WebhookSigner` на пять строк и порядок из
-> трёх шагов (получатели принимают оба → отправитель переходит на 2.0 →
-> получатели убирают legacy-ветку). С получателями, которыми вы не управляете,
-> нужен не порядок выкатки, а согласование. И учтите:
-> `roave/backward-compatibility-check` считает релиз чистым — он сравнивает
-> PHP-API, а слом здесь на проводе.
+С одним секретом байты на проводе те же, что у `rasuvaeff/yii3-webhooks` 2.x и 3.x: получателям ничего менять не нужно.
 
 | Метод | Описание |
 |---|---|
-| `sign(payload, secret, timestamp, eventId)` | Возвращает `WebhookSignature` |
+| `__construct(signatureHeader?, idHeader?)` | По умолчанию `X-Webhook-Signature`, `X-Webhook-Id`. Имя, не являющееся именем поля HTTP, или одно имя дважды отклоняются |
+| `sign(event, endpoint, at)` | Возвращает два заголовка; `at` должен быть позже начала Unix-эпохи |
 
 ### WebhookVerifier
 
+Интерфейс проверки входящих webhook-ов — принимающая половина `WebhookSigner`.
+
 | Метод | Описание |
 |---|---|
-| `__construct(signer, clock, toleranceSeconds?)` | Допуск по умолчанию: 300 с |
-| `verify(payload, secret, signature, eventId)` | Возвращает `bool`; использует `hash_equals` |
+| `verify(payload, headers, secrets)` | Возвращает `?VerifiedWebhook`; `null`, если webhook-у нельзя доверять |
+
+### HmacSha256Verifier
+
+Проверяет формат, который создаёт `HmacSha256Signer`.
+
+| Метод | Описание |
+|---|---|
+| `__construct(clock, toleranceSeconds?, signatureHeader?, idHeader?)` | Допуск по умолчанию 300 с, в обе стороны, включительно |
+| `verify(payload, headers, secrets)` | Сравнивает каждый `v1` с каждым секретом через `hash_equals` |
+
+### VerifiedWebhook
+
+| Свойство | Описание |
+|---|---|
+| `$eventId` | Подписанный id события — nonce для `ReplayGuard` |
+| `$signedAt` | `DateTimeImmutable`: подписанное время |
 
 ### WebhookRetryPolicy
 
@@ -364,50 +376,25 @@ Host сравнивается так, как его видит резолвер:
 
 ### WebhookDeliveryStorage
 
-Интерфейс backend-ов персистентности. В ядре поставляется
-`InMemoryDeliveryStorage` для тестов; в проде используйте персистентный backend.
+Интерфейс бэкендов хранения. В ядре есть `InMemoryDeliveryStorage` для тестов; постоянное хранилище — `rasuvaeff/yii3-webhooks-db`.
 
 | Метод | Описание |
 |---|---|
-| `save(delivery)` | Сохраняет новую доставку либо обновляет состояние попыток уже сохранённой — но не её статус |
-| `findPending(limit)` | Возвращает доставки в статусе `Pending` — готовые или нет, захваченные или нет |
-| `markDelivered(delivery)` | Помечает доставку как `Delivered`, если она ещё `Pending` |
-| `markFailed(delivery)` | Помечает доставку как `Failed`, если она ещё `Pending` |
+| `save(delivery)` | Сохраняет новую доставку или обновляет состояние попыток уже сохранённой — но не её статус |
+| `findPending(limit)` | Возвращает доставки в `Pending`, готовые или нет, захваченные или нет. Для дашбордов, не для worker-ов |
+| `claimReady(now, readyThresholds, maxAttempts, leaseSeconds?, limit?)` | Захватывает доставки, готовые к следующей попытке, пропуская те, что ещё ждут backoff |
+| `releaseClaim(delivery)` | Досрочно возвращает захват; `true`, если захват был снят |
+| `markDelivered(delivery)` | Помечает доставку доставленной, если она ещё `Pending` |
+| `markFailed(delivery)` | Помечает доставку неудачной, если она ещё `Pending` |
 | `getById(id)` | Загружает доставку по ID |
 
-Статус уже существующей доставки `save()` намеренно не пишет: иначе worker со
-устаревшей копией вернул бы завершённую доставку в `Pending` — и тот же webhook
-ушёл бы получателю второй раз. Статус пишут только `markDelivered()` и
-`markFailed()` — захват в это число не входит.
+Статус уже существующей доставки `save()` намеренно не пишет: иначе worker с устаревшей копией вернул бы завершённую доставку в `Pending` и доставил тот же webhook снова. Статус пишут только `markDelivered()` и `markFailed()` — захват к ним не относится.
 
-### ClaimingDeliveryStorage
+Владение — это захват на время, а не статус: захваченная доставка остаётся `Pending`, и погибший worker её не теряет — захват просто истекает. Исчерпавшие попытки доставки (`attempts >= maxAttempts`) тоже выдаются, потому что пометить их `Failed` может только вызывающий.
 
-Опциональный интерфейс (расширяет `WebhookDeliveryStorage`) для backend-ов,
-умеющих отдать доставку ровно одному worker-у. Реализуется в
-`rasuvaeff/yii3-webhooks-db`, а также в `InMemoryDeliveryStorage`.
+Если вы реализуете этот интерфейс, `claimReady()` пишет захват и больше ничего. Перевод статуса в «claimed»/«in-flight» вывел бы каждую захваченную доставку из `Pending`, с которым сравнивают `markDelivered()`/`markFailed()`, и их compare-and-set молча перестал бы записывать исходы.
 
-| Метод | Описание |
-|---|---|
-| `claimReady(now, readyThresholds, maxAttempts, leaseSeconds?, limit?)` | Захватывает доставки, готовые к следующей попытке, пропуская те, что ещё ждут backoff |
-| `releaseClaim(delivery)` | Досрочно возвращает захват; `true`, если он был снят |
-
-Владение — это lease, а не статус: захваченная доставка остаётся `Pending`, и
-упавший worker её не «подвешивает» — lease просто истекает. Исчерпавшие попытки
-доставки (`attempts >= maxAttempts`) тоже выдаются: пометить их `Failed` может
-только вызывающий.
-
-Если вы реализуете этот интерфейс: `claimReady()` пишет lease и больше ничего.
-Перевод статуса в «claimed»/«in-flight» вывел бы каждую захваченную доставку
-из-под `Pending`, с которым сравнивают `markDelivered()`/`markFailed()`, и их
-compare-and-set молча перестал бы фиксировать исходы.
-
-Каждый захват защищён токеном (3.0). `claimReady()` возвращает копии с токеном
-записанного lease (`withClaimToken()`), а `save()`, `markDelivered()`,
-`markFailed()` и `releaseClaim()` применяют копию с токеном, только пока этот
-токен — текущий lease доставки; сохранённая доставка токена не несёт. Копия без
-токена не проверяется. Истёкший lease, который никто не перехватил, всё ещё
-принадлежит своему worker-у. Шаги для собственной реализации storage — в
-[UPGRADE.md](UPGRADE.md).
+Каждый захват защищён токеном. `claimReady()` возвращает копии с токеном записанного захвата (`withClaimToken()`), а `save()`, `markDelivered()`, `markFailed()` и `releaseClaim()` применяют копию с токеном, только пока этот токен — текущий захват доставки; в самой сохранённой доставке токена нет. Копия без токена не проверяется. Истёкший захват, который никто не перехватил, всё ещё принадлежит своему worker-у.
 
 ### ReplayGuard
 
@@ -429,12 +416,13 @@ Backed string enum с тремя случаями:
 
 ### WebhookDispatcher
 
-Интерфейс реализаций HTTP-транспорта. В пакете нет конкретного dispatcher-а —
-подключайте собственный (Guzzle, PSR-18 и т.п.).
+Интерфейс реализаций HTTP-транспорта. Готового dispatcher-а в пакете нет — принесите свой (Guzzle, PSR-18 и т. д.); `examples/HttpWebhookDispatcher.php` — пример поверх любого клиента PSR-18.
 
 | Метод | Описание |
 |---|---|
-| `dispatch(event, endpoint)` | Отправляет подписанный webhook; возвращает `WebhookDelivery` |
+| `dispatch(event, endpoint, delivery)` | Делает одну попытку и возвращает `delivery` с записанной попыткой — `Delivered` при успехе. В хранилище ничего не пишет |
+
+Запись о доставке принадлежит вызывающему: `WebhookDelivery::create()` для первой попытки, захваченная копия для повтора.
 
 ### NonceStorage
 
@@ -458,7 +446,8 @@ Backed string enum с тремя случаями:
 
 ### InMemoryDeliveryStorage
 
-Реализация `WebhookDeliveryStorage` только для тестов. Реализует
+Реализация `WebhookDeliveryStorage` только для тестов, с тем же контрактом
+захвата и токенов, что у хранилища в базе. Реализует
 `IteratorAggregate` и `Countable` для удобной инспекции.
 
 | Метод | Описание |
@@ -495,7 +484,8 @@ Backed string enum с тремя случаями:
   $parts = parse_url($delivery->getEndpointUrl());
   $safe = ($parts['scheme'] ?? 'https') . '://' . ($parts['host'] ?? '') . ($parts['path'] ?? '');
   ```
-- Все параметры-секреты помечены `#[\SensitiveParameter]` — они не появятся в stack trace.
+- Все параметры-секреты помечены `#[\SensitiveParameter]` — они не появятся в stack trace, — а `WebhookSecrets` скрывает значения от `var_dump()`.
+- Запрос, в котором заголовок с id или с подписью пришёл дважды, отклоняется; так же и заголовок подписи с двумя timestamp.
 - Всегда валидируйте timestamp (допуск), чтобы предотвратить replay старых подписей.
 - Используйте `ReplayGuard` с персистентным `NonceStorage` в production; реализации
   хранилища обязаны атомарно отклонять дубликаты.
