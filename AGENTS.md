@@ -1,0 +1,150 @@
+# AGENTS.md — webhooks
+
+Guidance for AI agents working on this package. Read before changing code.
+
+## What this is
+
+`rasuvaeff/webhooks` provides Framework-agnostic HMAC-signed webhook infrastructure:
+outbound signing, inbound verification, replay protection, and retry policy.
+Namespace: `Rasuvaeff\Webhooks`.
+
+Public API:
+- `WebhookEvent` — immutable event value object (id, type, payload, occurredAt)
+- `WebhookEndpoint` — target URL + secret + optional headers
+- `WebhookSignature` — HMAC signature (timestamp + value) with header serialization
+- `WebhookSigner` — signing interface
+- `HmacSha256Signer` — HMAC-SHA256 implementation; signs the length-prefixed
+  canonical message (see Invariants)
+- `WebhookVerifier` — inbound verification: timestamp tolerance + HMAC comparison
+- `WebhookDelivery` — delivery attempt record (no secret stored; the endpoint
+  URL it does store is still sensitive — see Invariants)
+- `WebhookDeliveryStatus` — enum: `Pending`, `Delivered`, `Failed`
+- `WebhookDeliveryStorage` — storage interface
+- `ClaimingDeliveryStorage` — optional storage interface: lease-based claiming
+- `InMemoryDeliveryStorage` — test implementation (implements both)
+- `WebhookRetryPolicy` — retry logic (maxAttempts, delaySeconds)
+- `WebhookDispatcher` — dispatcher interface
+- `NonceStorage` — nonce storage interface
+- `InMemoryNonceStorage` — test implementation
+- `ReplayGuard` — checks and marks nonces, throws on duplicate
+
+HTTP client is NOT a dependency. `WebhookDispatcher` implementations live in
+adapter packages.
+
+## Golden rules
+
+1. **Verification is mandatory.** Never claim "done" without a fresh green
+   `composer build`. "Should work" does not count.
+2. **No suppressions.** No `@psalm-suppress`, no baseline. Fix the root cause.
+3. **Secrets must not leak.** `WebhookDelivery` stores only `endpointUrl`, never
+   the secret. Use `#[\SensitiveParameter]` on all secret parameters.
+4. **Preserve the public contract.** Update README + tests with any API change.
+
+## Commands
+
+No PHP/Composer on the host — run in Docker via the `composer:2` image.
+
+```bash
+docker run --rm -v "$PWD":/app -w /app composer:2 composer build
+docker run --rm -v "$PWD":/app -w /app composer:2 composer cs:fix
+docker run --rm -v "$PWD":/app -w /app composer:2 composer psalm
+docker run --rm -v "$PWD":/app -w /app composer:2 composer test
+docker run --rm -v "$PWD":/app -w /app composer:2 composer release-check
+```
+
+Or with Make:
+
+```bash
+make build
+make cs-fix
+make psalm
+make test
+make test-coverage
+make mutation
+make release-check
+```
+
+`composer.lock` is gitignored (library).
+`make test-coverage` and `make mutation` bootstrap `pcov` inside the
+`composer:2` container because the base image has no coverage driver.
+
+## Invariants & gotchas
+
+- **Event id belongs to the domain, not to this package.** It leaves in
+  `X-Webhook-Id` and is the receiver's deduplication key, so
+  `WebhookEvent::create(id: ...)` should carry the domain event's identifier;
+  omitted, it falls back to 32 random hex characters. There is deliberately no
+  id-generator interface (unlike `outbox`): `WebhookDispatcher` is an
+  interface, so no object in this package could hold one — the application owns
+  id policy and the README shows the wrapper-factory recipe.
+- **Delivery ids must stay within 32 characters** — the `id` column width in
+  `yii3-webhooks-db`. Nothing derives meaning from the id's shape (the storage
+  uses it only as an equality condition), so `create(id: ...)` is pure
+  convenience, but the ceiling is real.
+- Canonical message for signing:
+  `"{strlen(eventId)}.{eventId}.{timestamp}.{strlen(payload)}.{payload}"`, where
+  `eventId` is sent as the `X-Webhook-Id` header and `payload` is the exact raw
+  body string. Do not re-encode JSON before verification. **The length prefixes
+  are load-bearing**: `.` is legal inside an event id, so without them one signed
+  string parses into several (eventId, timestamp, payload) triples and an
+  intercepted delivery can be re-framed around the same signature with a payload
+  of the attacker's choosing (and a different replay-guard nonce). Any change to
+  the canonical message breaks every deployed receiver — treat it as such.
+- **Storage contract.** `save()` must never write the status of a delivery that
+  already exists (a stale copy would resurrect a finished delivery);
+  `markDelivered()`/`markFailed()` are the only writers of a status. A claim is
+  not one of them: `claimReady()` writes a lease while the delivery stays
+  `Pending`, and a backend that flipped the status while claiming would put
+  every claimed delivery outside the `Pending` the two terminal methods compare
+  against. With more than one worker the storage must implement
+  `ClaimingDeliveryStorage` — `findPending()` is not a fallback for one that
+  does not, because every worker gets the same batch; that case means one
+  worker. `claimReady()` must also hand out deliveries with
+  `attempts >= maxAttempts` — nothing else can terminate them.
+  `markDelivered()`/`markFailed()` are a compare-and-set on `Pending`: the loser
+  of a race must not overwrite the winner's outcome. **Claims are fenced (3.0,
+  #38):** `claimReady()` stamps each copy with its lease token, and `save()`,
+  `mark*()`, `releaseClaim()` drop a token-carrying copy whose token is no
+  longer the stored one — otherwise a worker whose lease overran frees the new
+  holder's lease and rolls `attempts` back. Token-less copies stay unfenced;
+  an expired but unreclaimed lease still accepts its worker. The token is never
+  stored with the delivery. `WorkerPoolSimulationTest`
+  (rasuvaeff/property-testing-sim) runs past the lease assumption and is the
+  guard: raise its `runs`/`maxLength` locally (20000 × 80) after touching the
+  claim path. `InMemoryDeliveryStorage`
+  obeys the same rule, so a consumer debugged against it behaves the same in
+  production.
+- **`WebhookEndpoint` treats the URL as attacker-controlled**: http/https only,
+  a host that is a host name or IP literal, no credentials, and no loopback /
+  private / link-local / reserved IP literal unless `allowPrivateNetwork: true`.
+  A single trailing dot is the DNS root label and is stripped before every host
+  check — `localhost.` and `127.0.0.1.` are the same names as `localhost` and
+  `127.0.0.1` to a resolver, and used to walk straight past the loopback check;
+  the normalisation touches the comparison only, never the stored URL. It
+  deliberately does not resolve host names — resolving guards, redirect policy
+  and timeouts belong to the dispatcher (README Security section).
+- **The endpoint URL is sensitive, and a `WebhookDelivery` is not safe to log
+  as-is.** Credentials are rejected but a query string is accepted and stored
+  verbatim, so `https://host/hook?token=…` is a receiver credential sitting in
+  the delivery row. Anything logging a delivery must redact query and fragment;
+  never re-add the "safe to log" phrasing that used to be here.
+- Signature header format: `t={timestamp},v1={hmac_hex}`.
+- Signature comparison MUST use `hash_equals()` — never `===`.
+- `WebhookVerifier` returns `bool` — it does NOT throw on invalid signatures.
+- `NonceStorage::add()` must be atomic and return false on duplicate nonce;
+  `ReplayGuard::accept()` throws `RuntimeException` when storage rejects it.
+- `WebhookDelivery::withAttempt(DateTimeImmutable, ?string)` increments attempts and
+  sets `lastAttemptAt`; `lastError` is cleared when null is passed.
+- `WebhookRetryPolicy::isReadyForRetry()` takes `DateTimeImmutable $now` — caller provides clock.
+- Code: `declare(strict_types=1)`, `final readonly class`, `#[\Override]`,
+  explicit types, `#[\SensitiveParameter]` on secrets.
+
+- `examples/` is part of the public contract: keep scripts runnable and update
+  `examples/README.md` when example usage changes.
+
+## When you finish
+
+- Update `README.md` (and `examples/` if usage changed); update `CHANGELOG.md`
+  when releasing.
+- Re-run `composer build`; if the change affects the public API or release
+  process, also run `make release-check`. Paste the output.
