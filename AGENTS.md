@@ -100,7 +100,11 @@ make release-check
   landed. They always dropped a stale write silently; the answer is how a
   worker learns its lease was taken over. `save()` of a copy without a token
   is always `true`. Do not turn a `false` into an exception: it is the
-  expected outcome of a lease overrun, not a storage failure.
+  expected outcome of a lease overrun, not a storage failure. The answer of
+  `save()` is about the lease, not about the row: the same copy saved twice
+  changes nothing and still landed. `webhooks-testing` checks exactly that,
+  because MySQL counts changed rows and both database storages had to add a
+  lease lookup for it.
 - **`leaseSeconds` is a staleness threshold of the claimer, not a duration of
   the holder.** A storage records when a lease was taken, so the worker that
   claims decides how old is old enough. The interface says so; do not document

@@ -62,7 +62,10 @@ interface WebhookDeliveryStorage
      * @return bool true when the delivery was written; false when the copy
      *              carries a token that is no longer the delivery's current
      *              lease, and nothing was changed. A copy without a token is
-     *              always written
+     *              always written. The answer is about the lease, not about
+     *              the row: the same copy saved twice changes nothing the
+     *              second time and still landed — a backend must not answer
+     *              from a count of changed rows, which MySQL reports as zero
      */
     public function save(WebhookDelivery $delivery): bool;
 
