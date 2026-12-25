@@ -38,7 +38,7 @@ final class InMemoryDeliveryStorageTest
         $this->endpoint = new WebhookEndpoint(url: 'https://example.com', secret: 'secret');
         $this->now = new DateTimeImmutable('2026-08-22 12:00:00');
         // delays: 30, 60, 120, 240 (capped) — thresholds keyed 1..4
-        $this->policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 30, cap: 240);
+        $this->policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 30, capSeconds: 240);
     }
 
     private function delivery(string $id, string $createdAt = '2026-08-22 10:00:00'): WebhookDelivery
@@ -679,6 +679,66 @@ final class InMemoryDeliveryStorageTest
         $this->fixture->save($this->delivery('d0'));
 
         Assert::same($this->claim()[0]->getClaimToken(), 'claim-1');
+    }
+
+    // --- every write says whether it landed --------------------------------------
+
+    /**
+     * A write that was dropped is invisible in the storage; the answer is how
+     * a worker learns its lease was taken over and the webhook may go out
+     * twice.
+     */
+    public function everyWriteSaysWhetherItLanded(): void
+    {
+        Assert::true($this->fixture->save($this->delivery('d0')));
+        Assert::true($this->fixture->save($this->delivery('d1', '2026-08-22 10:00:01')));
+        [$a0, $a1] = $this->claim();
+
+        // the current holder writes
+        Assert::true($this->fixture->save($a0->withAttempt($this->now, error: 'HTTP 503')));
+
+        // both leases are taken over
+        [$b0, $b1] = $this->claim($this->now->modify('+300 seconds'));
+
+        Assert::false($this->fixture->save($a0->withAttempt($this->now, error: 'late')));
+        Assert::false($this->fixture->markDelivered($a0->withAttempt($this->now)));
+        Assert::false($this->fixture->markFailed($a1->withAttempt($this->now, error: 'HTTP 410')));
+        Assert::same($this->fixture->getById('d0')?->getLastError(), 'HTTP 503');
+
+        Assert::true($this->fixture->markDelivered($b0->withAttempt($this->now)));
+        Assert::true($this->fixture->markFailed($b1->withAttempt($this->now, error: 'HTTP 410')));
+        Assert::same($this->fixture->getById('d0')?->getStatus(), WebhookDeliveryStatus::Delivered);
+        Assert::same($this->fixture->getById('d1')?->getStatus(), WebhookDeliveryStatus::Failed);
+    }
+
+    public function aTerminalWriteIsRefusedForADeliveryThatIsNotPendingOrIsUnknown(): void
+    {
+        $this->fixture->save($this->delivery('d0'));
+
+        Assert::true($this->fixture->markDelivered($this->delivery('d0')));
+        // finished: the outcome is final
+        Assert::false($this->fixture->markFailed($this->delivery('d0')));
+        Assert::false($this->fixture->markDelivered($this->delivery('d0')));
+        Assert::false($this->fixture->markDelivered($this->delivery('ghost')));
+        Assert::false($this->fixture->markFailed($this->delivery('ghost')));
+        // save() of a copy without a token is always written, and creates
+        Assert::true($this->fixture->save($this->delivery('d0')));
+        Assert::true($this->fixture->save($this->delivery('new')));
+        Assert::same($this->fixture->getById('d0')?->getStatus(), WebhookDeliveryStatus::Delivered);
+    }
+
+    public function aLimitBelowOneAsksForNothing(): void
+    {
+        $this->fixture->save($this->delivery('d0'));
+        $this->fixture->save($this->delivery('d1', '2026-08-22 10:00:01'));
+
+        Assert::same($this->fixture->findPending(0), []);
+        Assert::same($this->fixture->findPending(-1), []);
+        Assert::same($this->claim(limit: 0), []);
+        Assert::same($this->claim(limit: -1), []);
+        // nothing was leased by the calls above
+        Assert::same($this->ids($this->claim(limit: 1)), ['d0']);
+        Assert::same($this->ids($this->fixture->findPending(1)), ['d0']);
     }
 
     /**

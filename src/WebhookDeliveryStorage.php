@@ -58,8 +58,16 @@ interface WebhookDeliveryStorage
      * is written only while that token is the delivery's current lease — see
      * the interface description. The token itself is never stored as part of
      * the delivery.
+     *
+     * @return bool true when the delivery was written; false when the copy
+     *              carries a token that is no longer the delivery's current
+     *              lease, and nothing was changed. A copy without a token is
+     *              always written. The answer is about the lease, not about
+     *              the row: the same copy saved twice changes nothing the
+     *              second time and still landed — a backend must not answer
+     *              from a count of changed rows, which MySQL reports as zero
      */
-    public function save(WebhookDelivery $delivery): void;
+    public function save(WebhookDelivery $delivery): bool;
 
     /**
      * The oldest pending deliveries, regardless of whether their backoff has
@@ -70,6 +78,9 @@ interface WebhookDeliveryStorage
      * polling this method gets the same batch and POSTs all of it, so the
      * receiver sees each webhook once per worker. Workers use
      * {@see self::claimReady()}.
+     *
+     * @param int $limit maximum number of deliveries to list; below 1 lists
+     *        nothing
      *
      * @return list<WebhookDelivery>
      */
@@ -82,8 +93,14 @@ interface WebhookDeliveryStorage
      *
      * The attempt state (attempts, last attempt, last error) of the passed
      * delivery is persisted along with the status.
+     *
+     * @return bool true when the delivery became delivered; false when it is
+     *              unknown, no longer pending, or held under another lease,
+     *              and nothing was changed. A false after a successful
+     *              request means the receiver may see this webhook twice:
+     *              another worker took the delivery over
      */
-    public function markDelivered(WebhookDelivery $delivery): void;
+    public function markDelivered(WebhookDelivery $delivery): bool;
 
     /**
      * Marks the delivery as failed, if it is still pending — and, for a
@@ -92,8 +109,12 @@ interface WebhookDeliveryStorage
      *
      * The attempt state (attempts, last attempt, last error) of the passed
      * delivery is persisted along with the status.
+     *
+     * @return bool true when the delivery became failed; false when it is
+     *              unknown, no longer pending, or held under another lease,
+     *              and nothing was changed
      */
-    public function markFailed(WebhookDelivery $delivery): void;
+    public function markFailed(WebhookDelivery $delivery): bool;
 
     /**
      * Atomically leases up to $limit pending deliveries that are ready for
@@ -137,10 +158,16 @@ interface WebhookDeliveryStorage
      *
      * @param array<int, DateTimeImmutable> $readyThresholds attempt count => the
      *        latest `lastAttemptAt` that is ready at $now
-     * @param int $maxAttempts attempts after which a delivery is exhausted
-     * @param int $leaseSeconds how long the claim holds; must outlive the
-     *        slowest delivery attempt, or two workers get the same delivery
-     * @param int $limit maximum number of deliveries to claim
+     * @param positive-int $maxAttempts attempts after which a delivery is exhausted
+     * @param positive-int $leaseSeconds how old a lease has to be before this
+     *        call may take it over. The storage keeps when a lease was taken,
+     *        not when it ends: it is the claiming worker's value that decides,
+     *        so a worker asking for 10 takes over a lease another worker took
+     *        expecting 600. Give every worker of one queue the same value, and
+     *        make it outlive the slowest delivery attempt, or two workers get
+     *        the same delivery
+     * @param int $limit maximum number of deliveries to claim; below 1 claims
+     *        nothing
      *
      * @return list<WebhookDelivery>
      */

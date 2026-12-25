@@ -80,7 +80,9 @@ retry policy for webhooks. No HTTP client dependency — you implement
    with `claimReady()`. Pass each claimed delivery to
    `dispatch($event, $endpoint, $claimed)` — the dispatcher records the attempt
    on that record; never create a new `WebhookDelivery` for a retry. Mark or
-   `releaseClaim()` everything `claimReady()` returned. `save()` never changes the status of a
+   `releaseClaim()` everything `claimReady()` returned. Every write
+   (`save()`, `markDelivered()`, `markFailed()`, `releaseClaim()`) returns `bool`:
+   `false` means the lease was taken over and nothing was written — log it. `save()` never changes the status of a
    delivery that already exists, and neither does a claim — only
    `markDelivered()`/`markFailed()` write a status, which is what stops a stale
    copy from resurrecting a finished delivery.
@@ -93,8 +95,9 @@ retry policy for webhooks. No HTTP client dependency — you implement
    leaves in `X-Webhook-Id` and is the receiver's deduplication key — if the
    package generates one, a republish of the same domain event arrives under a
    new id and the receiver cannot tell it is a duplicate. Omitted, the id is 32
-   random hex characters. `WebhookDelivery::create(id: ...)` exists too; keep
-   it within 32 characters, the column width in `yii3-webhooks-db`.
+   random hex characters. An event id is 1–255 printable ASCII
+   characters with no space at either end. `WebhookDelivery::create(id: ...)`
+   exists too; the bundled storages hold 32 characters for it.
 
 8. **Finalize exhausted deliveries.** When `WebhookRetryPolicy::shouldRetry()`
    is `false`, call `$storage->markFailed($delivery)` — otherwise the delivery

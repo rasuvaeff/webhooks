@@ -31,10 +31,10 @@ final class InMemoryDeliveryStorage implements WebhookDeliveryStorage, IteratorA
     private int $claimBatches = 0;
 
     #[\Override]
-    public function save(WebhookDelivery $delivery): void
+    public function save(WebhookDelivery $delivery): bool
     {
         if (!$this->mayWrite($delivery)) {
-            return;
+            return false;
         }
 
         $existing = $this->deliveries[$delivery->getId()] ?? null;
@@ -46,6 +46,8 @@ final class InMemoryDeliveryStorage implements WebhookDeliveryStorage, IteratorA
         $this->deliveries[$delivery->getId()] = $existing instanceof WebhookDelivery
             ? $delivery->withStatus($existing->getStatus())
             : $delivery;
+
+        return true;
     }
 
     #[\Override]
@@ -59,7 +61,7 @@ final class InMemoryDeliveryStorage implements WebhookDeliveryStorage, IteratorA
 
         usort($pending, $this->compareQueueOrder(...));
 
-        return array_slice($pending, 0, $limit);
+        return array_slice($pending, 0, max(0, $limit));
     }
 
     #[\Override]
@@ -86,7 +88,7 @@ final class InMemoryDeliveryStorage implements WebhookDeliveryStorage, IteratorA
         // a counter keeps runs against this storage reproducible
         $token = 'claim-' . ++$this->claimBatches;
 
-        foreach (array_slice($claimable, 0, $limit) as $delivery) {
+        foreach (array_slice($claimable, 0, max(0, $limit)) as $delivery) {
             $this->claims[$delivery->getId()] = ['at' => $now, 'token' => $token];
             $claimed[] = $delivery->withClaimToken($token);
         }
@@ -114,15 +116,15 @@ final class InMemoryDeliveryStorage implements WebhookDeliveryStorage, IteratorA
     }
 
     #[\Override]
-    public function markDelivered(WebhookDelivery $delivery): void
+    public function markDelivered(WebhookDelivery $delivery): bool
     {
-        $this->markTerminal(delivery: $delivery, status: WebhookDeliveryStatus::Delivered);
+        return $this->markTerminal(delivery: $delivery, status: WebhookDeliveryStatus::Delivered);
     }
 
     #[\Override]
-    public function markFailed(WebhookDelivery $delivery): void
+    public function markFailed(WebhookDelivery $delivery): bool
     {
-        $this->markTerminal(delivery: $delivery, status: WebhookDeliveryStatus::Failed);
+        return $this->markTerminal(delivery: $delivery, status: WebhookDeliveryStatus::Failed);
     }
 
     #[\Override]
@@ -156,7 +158,7 @@ final class InMemoryDeliveryStorage implements WebhookDeliveryStorage, IteratorA
      * The loser of a race must not overwrite the winner's outcome, and a test
      * suite that lets it here would pass on this storage and fail in production.
      */
-    private function markTerminal(WebhookDelivery $delivery, WebhookDeliveryStatus $status): void
+    private function markTerminal(WebhookDelivery $delivery, WebhookDeliveryStatus $status): bool
     {
         $id = $delivery->getId();
         $stored = $this->deliveries[$id] ?? null;
@@ -165,11 +167,13 @@ final class InMemoryDeliveryStorage implements WebhookDeliveryStorage, IteratorA
             || $stored->getStatus() !== WebhookDeliveryStatus::Pending
             || !$this->mayWrite($delivery)
         ) {
-            return;
+            return false;
         }
 
         $this->deliveries[$id] = $delivery->withStatus($status)->withClaimToken(null);
         unset($this->claims[$id]);
+
+        return true;
     }
 
     private function isLeaseFree(string $id, DateTimeImmutable $leaseExpiry): bool

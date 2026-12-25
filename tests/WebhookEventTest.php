@@ -12,6 +12,7 @@ use Rasuvaeff\PropertyTesting\Property;
 use Rasuvaeff\Webhooks\WebhookEvent;
 use Testo\Assert;
 use Testo\Codecov\Covers;
+use Testo\Data\DataProvider;
 use Testo\Test;
 
 #[Test]
@@ -78,6 +79,57 @@ final class WebhookEventTest
         } catch (InvalidArgumentException $e) {
             Assert::string($e->getMessage())->contains('Event id must not be empty');
         }
+    }
+
+    /**
+     * The id leaves in a header, is signed, and becomes the receiver's nonce:
+     * printable ASCII, a space only inside, 255 characters at most.
+     */
+    #[DataProvider('idProvider')]
+    public function acceptsOnlyAnIdThatSurvivesAHeaderAndFitsANonce(string $id, bool $accepted): void
+    {
+        $thrown = null;
+
+        try {
+            new WebhookEvent(id: $id, type: 'test', payload: '{}', occurredAt: new DateTimeImmutable('@1'));
+        } catch (InvalidArgumentException $e) {
+            $thrown = $e->getMessage();
+        }
+
+        Assert::same($thrown, $accepted ? null : 'Event id must be 1 to 255 printable ASCII characters with no space at either end');
+    }
+
+    public static function idProvider(): iterable
+    {
+        yield 'hex' => ['9f86d081884c7d659a2feaa0c55ad015', true];
+        yield 'uuid' => ['018f4e3a-7b1c-7d2e-9a3f-5c6d7e8f9a0b', true];
+        yield 'a domain id with punctuation' => ['order.created:42/retry#1', true];
+        yield 'one character' => ['a', true];
+        yield 'the lowest printable character' => ['!', true];
+        yield 'the highest printable character' => ['~', true];
+        yield 'two characters' => ['ab', true];
+        yield 'a space inside' => ['order 42', true];
+        yield 'several spaces inside' => ['a  b', true];
+        yield '255 characters' => [str_repeat('a', 255), true];
+        yield '255 characters with spaces inside' => ['a' . str_repeat(' ', 253) . 'b', true];
+        yield '256 characters' => [str_repeat('a', 256), false];
+        yield 'a space in front' => [' order-42', false];
+        yield 'a space at the end' => ['order-42 ', false];
+        yield 'only a space' => [' ', false];
+        yield 'a line break inside' => ["order\r\nX-Injected: 1", false];
+        yield 'a line break at the end' => ["order-42\n", false];
+        yield 'a tab inside' => ["order\t42", false];
+        yield 'a tab at the end' => ["order-42\t", false];
+        yield 'a NUL byte' => ["order\0", false];
+        yield 'the DEL character' => ["order\x7F", false];
+        yield 'the character before space, in front' => ["\x1Forder", false];
+        yield 'a non-ASCII letter' => ['заказ-42', false];
+        yield 'a non-ASCII letter at the end' => ['order-é', false];
+    }
+
+    public function theLongestIdIsAPublicConstant(): void
+    {
+        Assert::same(WebhookEvent::MAX_ID_LENGTH, 255);
     }
 
     public function throwsOnEmptyType(): void

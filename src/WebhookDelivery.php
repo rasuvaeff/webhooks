@@ -50,8 +50,8 @@ final readonly class WebhookDelivery
 
     /**
      * @param ?string $id id of this delivery attempt record; null generates 32
-     *                    random hex characters. Keep it within 32 characters —
-     *                    that is the column width in rasuvaeff/yii3-webhooks-db
+     *                    random hex characters. The core does not limit it; a
+     *                    storage does — the bundled ones hold 32 characters
      */
     public static function create(
         WebhookEvent $event,

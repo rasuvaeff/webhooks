@@ -21,7 +21,7 @@ use Rasuvaeff\Webhooks\WebhookEvent;
 use Rasuvaeff\Webhooks\WebhookRetryPolicy;
 
 $storage = new InMemoryDeliveryStorage();
-$policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 60, cap: 3600);
+$policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 60, capSeconds: 3600);
 $now = new DateTimeImmutable('2026-08-22 12:00:00');
 $endpoint = new WebhookEndpoint(url: 'https://partner.example.com/webhook', secret: 'whsec_test');
 

@@ -83,7 +83,14 @@ $event = WebhookEvent::create(
 );
 ```
 
-Omitted, the id is 32 random hex characters, unchanged from previous versions.
+Omitted, the id is 32 random hex characters.
+
+An id is 1 to 255 printable ASCII characters with no space at either end;
+anything else is an `InvalidArgumentException`. The id leaves in an HTTP
+header, is part of what is signed and becomes the receiver's replay nonce: a
+line break would end the header, and a space at an end is signed by the sender
+and trimmed on the way, so such a delivery would never verify. A UUID, a ULID
+or `order.created:42` all fit.
 
 Unlike [rasuvaeff/outbox](https://github.com/rasuvaeff/outbox), this
 package binds no id generator: `WebhookDispatcher` is an interface and the
@@ -108,8 +115,8 @@ final readonly class EventFactory
 ```
 
 `WebhookDelivery::create()` takes `id` too, for applications that generate
-delivery record ids themselves. Keep those within 32 characters — that is the
-column width in `rasuvaeff/yii3-webhooks-db`.
+delivery record ids themselves. The core does not limit it; the storage does —
+`rasuvaeff/webhooks-pdo` and `rasuvaeff/yii3-webhooks-db` hold 32 characters.
 
 ### Verifying an inbound webhook
 
@@ -216,8 +223,8 @@ new secret in its own time:
 2. the receiver switches to the new secret (or accepts both);
 3. the sender drops the old secret.
 
-A receiver that reads a single `v1` — `rasuvaeff/yii3-webhooks` 3.x and older
-took the last one — verifies only against the old secret during step 1 and
+A receiver that reads a single `v1` and takes the last one verifies only
+against the old secret during step 1 and
 fails as soon as it switches. Rotate with such a receiver by changing both
 sides at once.
 
@@ -238,6 +245,13 @@ if ($verified !== null) {
 }
 ```
 
+A nonce is needed for as long as its signature would still verify — the
+verifier's tolerance, 300 seconds by default, in both directions. Prune the
+nonce storage on a schedule, but never delete a nonce younger than **twice the
+tolerance**: delete it sooner and the same request passes again. Decide on
+`accept()` alone; checking `isReplayed()` first and accepting afterwards lets
+two copies of one request through between the two calls.
+
 ### Tracking deliveries
 
 ```php
@@ -247,7 +261,7 @@ use Rasuvaeff\Webhooks\WebhookRetryPolicy;
 
 $storage = new InMemoryDeliveryStorage();
 $policy = WebhookRetryPolicy::fixed(maxAttempts: 3, delaySeconds: 60);
-// or: WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, cap: 3600)
+// or: WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, capSeconds: 3600)
 
 $delivery = WebhookDelivery::create(event: $event, endpoint: $endpoint);
 $storage->save($delivery);
@@ -281,19 +295,36 @@ foreach ($batch as $claimed) {
     $delivery = $dispatcher->dispatch($event, $endpoint, $claimed);
 
     if ($delivery->getStatus() === WebhookDeliveryStatus::Delivered) {
-        $storage->markDelivered($delivery);
+        $landed = $storage->markDelivered($delivery);
     } elseif (!$policy->shouldRetry($delivery)) {
-        $storage->markFailed($delivery);
+        $landed = $storage->markFailed($delivery);
     } else {
-        $storage->save($delivery);         // the attempt and its error
-        $storage->releaseClaim($delivery); // claimable again once the backoff allows
+        $landed = $storage->save($delivery);   // the attempt and its error
+        $storage->releaseClaim($delivery);     // claimable again once the backoff allows
+    }
+
+    if (!$landed) {
+        // the lease was taken over while this worker was delivering: another
+        // worker holds the delivery now, and the receiver may get it twice
+        $logger->warning('Webhook delivery lease was lost', ['delivery' => $delivery->getId()]);
     }
 }
 ```
 
+Every write answers whether it landed. `false` means the storage dropped it:
+the copy carries the token of a lease that is no longer the current one, or —
+for `markDelivered()` / `markFailed()` — the delivery is no longer pending.
+Nothing is wrong with the storage then; it is the signal that `leaseSeconds`
+is too short for the slowest attempt.
+
+A dispatcher may also return the delivery as `Failed` — for an answer that no
+retry will change, such as `410 Gone`. The loop above handles it:
+`shouldRetry()` is false for a delivery that is not pending, so it goes to
+`markFailed()`.
+
 `dispatch()` records the attempt on the delivery it was given — the claimed one — so a retry is a second attempt on the same record, not a second record. The claim token travels with it through `withAttempt()` and `withStatus()`.
 
-`leaseSeconds` must outlive the slowest delivery attempt: a lease that expires while its worker is still delivering lets a second worker claim the same delivery, and the receiver gets it twice. That duplicate is all an overrun costs: each claimed copy carries its lease's token, and once another worker has claimed the delivery, the late worker's `save()`, `markDelivered()`, `markFailed()` and `releaseClaim()` are dropped — it can neither free the new holder's lease nor roll the attempt count back. Save before you release, and every claimed delivery must be marked or released, or it waits out the whole lease before anyone sees it again.
+`leaseSeconds` is how old a lease has to be before a claim may take it over. The storage keeps when a lease was taken, not when it ends, so it is the claiming worker's value that decides: give every worker of one queue the same one. It must outlive the slowest delivery attempt: a lease that expires while its worker is still delivering lets a second worker claim the same delivery, and the receiver gets it twice. That duplicate is all an overrun costs: each claimed copy carries its lease's token, and once another worker has claimed the delivery, the late worker's `save()`, `markDelivered()`, `markFailed()` and `releaseClaim()` are dropped — it can neither free the new holder's lease nor roll the attempt count back. Save before you release, and every claimed delivery must be marked or released, or it waits out the whole lease before anyone sees it again.
 
 A `WebhookDelivery` carries the event's id, type and destination — not its payload, and no way to reach the endpoint's secret. That split is deliberate: payloads are large and secrets should not sit next to a table anyone queries for delivery status. It does mean a worker needs two lookups of its own, and both should be done per batch rather than per delivery:
 
@@ -308,8 +339,8 @@ A `WebhookDelivery` carries the event's id, type and destination — not its pay
 
 | Method | Description |
 |---|---|
-| `create(type, payload, occurredAt?, id?)` | Factory; `id` = the domain event's id, omitted → 32-char hex |
-| `getId()` | 32-char hex ID |
+| `create(type, payload, occurredAt?, id?)` | Factory; `id` = the domain event's id, omitted → 32-char hex. 1–255 printable ASCII characters, no space at either end |
+| `getId()` | The id passed in, or the generated 32-char hex |
 | `getType()` | Event type string |
 | `getPayload()` | Raw payload bytes to sign and deliver |
 | `getOccurredAt()` | `DateTimeImmutable` |
@@ -352,7 +383,7 @@ Signs `"{len(eventId)}.{eventId}.{timestamp}.{len(payload)}.{payload}"` with HMA
 
 The length prefixes are what makes the message canonical: `.` is legal inside an event id, so without them one signed string parses into several different (eventId, timestamp, payload) triples and an intercepted delivery can be re-framed around the same signature.
 
-With one secret the bytes on the wire are those of `rasuvaeff/yii3-webhooks` 2.x and 3.x: receivers need no change.
+With one secret the header is `t=<unix time>,v1=<hex>` and nothing else; that form is frozen, and receivers already in the field (including those built on `rasuvaeff/yii3-webhooks` 2.x and 3.x) need no change.
 
 | Method | Description |
 |---|---|
@@ -407,8 +438,8 @@ Verifies the Standard Webhooks format, whoever sent it.
 | Method | Description |
 |---|---|
 | `fixed(maxAttempts?, delaySeconds?)` | Constant delay; default: 3 attempts, 60s |
-| `exponential(maxAttempts?, baseSeconds?, cap?, multiplier?)` | Doubling delay; default: 5 attempts, 10s base, 3600s cap |
-| `getMaxAttempts()` | Max retry attempts |
+| `exponential(maxAttempts?, baseSeconds?, capSeconds?, multiplier?)` | Doubling delay; default: 5 attempts, 10s base, 3600s cap |
+| `getMaxAttempts()` | Attempts in all, the first one included |
 | `nextDelaySeconds(attempts)` | Delay before next attempt; `attempts` = current attempt count |
 | `shouldRetry(delivery)` | Returns `true` when status is Pending and attempts < maxAttempts |
 | `isReadyForRetry(delivery, now)` | Returns `true` when delay has elapsed |
@@ -418,8 +449,8 @@ Verifies the Standard Webhooks format, whoever sent it.
 
 | Method | Description |
 |---|---|
-| `create(event, endpoint, createdAt?, id?)` | Factory; stores URL only (no secret). Keep `id` ≤ 32 chars (DB column width) |
-| `getId()` | 32-char hex ID |
+| `create(event, endpoint, createdAt?, id?)` | Factory; stores URL only (no secret). `id` omitted → 32-char hex; the bundled storages hold 32 characters |
+| `getId()` | The id passed in, or the generated 32-char hex |
 | `getEventId()` | Source event ID |
 | `getEventType()` | Source event type |
 | `getEndpointUrl()` | Endpoint URL |
@@ -435,16 +466,16 @@ Verifies the Standard Webhooks format, whoever sent it.
 
 ### WebhookDeliveryStorage
 
-Interface for persistence backends. Core ships `InMemoryDeliveryStorage` for tests; `rasuvaeff/yii3-webhooks-db` is a persistent one.
+Interface for persistence backends. Core ships `InMemoryDeliveryStorage` for tests; `rasuvaeff/webhooks-pdo` (plain PDO) and `rasuvaeff/yii3-webhooks-db` (Yii DB) are persistent ones, and `rasuvaeff/webhooks-testing` checks a storage against the contract.
 
 | Method | Description |
 |---|---|
-| `save(delivery)` | Stores a new delivery, or updates the attempt state of one already stored — never its status |
+| `save(delivery)` | Stores a new delivery, or updates the attempt state of one already stored — never its status. `false` when the copy's lease is no longer the current one and nothing was written |
 | `findPending(limit)` | Returns pending deliveries, ready or not, claimed or not. For dashboards, not for workers |
-| `claimReady(now, readyThresholds, maxAttempts, leaseSeconds?, limit?)` | Leases the deliveries that are ready for another attempt, skipping the ones still backing off |
+| `claimReady(now, readyThresholds, maxAttempts, leaseSeconds?, limit?)` | Leases the deliveries that are ready for another attempt, skipping the ones still backing off. A `limit` below 1 claims nothing |
 | `releaseClaim(delivery)` | Gives a lease back early; `true` when one was cleared |
-| `markDelivered(delivery)` | Marks a delivery as delivered, if it is still pending |
-| `markFailed(delivery)` | Marks a delivery as failed, if it is still pending |
+| `markDelivered(delivery)` | Marks a delivery as delivered, if it is still pending; `true` when it did |
+| `markFailed(delivery)` | Marks a delivery as failed, if it is still pending; `true` when it did |
 | `getById(id)` | Loads a delivery by ID |
 
 The status of a delivery that already exists is deliberately not written by `save()`: a worker holding a stale copy would otherwise put a finished delivery back into `Pending` and deliver the same webhook again. `markDelivered()` and `markFailed()` are the only methods that ever write a status — claiming is not one of them.
@@ -510,7 +541,7 @@ Test-only `WebhookDeliveryStorage` implementation, with the same claim and fenci
 |---|---|
 | `save(delivery)` | Stores a delivery record; keeps the stored status of one already there |
 | `findPending(limit)` | Returns pending deliveries |
-| `claimReady(now, readyThresholds, maxAttempts, leaseSeconds?, limit?)` | Leases ready deliveries — same contract as the DB backend |
+| `claimReady(now, readyThresholds, maxAttempts, leaseSeconds?, limit?)` | Leases ready deliveries — same contract as the database backends |
 | `releaseClaim(delivery)` | Gives a lease back early |
 | `markDelivered(delivery)` | Sets status to `Delivered`, if the stored delivery is still pending |
 | `markFailed(delivery)` | Sets status to `Failed`, if the stored delivery is still pending |

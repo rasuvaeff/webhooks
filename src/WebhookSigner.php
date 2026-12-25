@@ -25,6 +25,12 @@ interface WebhookSigner
      * @return non-empty-array<non-empty-string, string> header name => value. The
      *         payload to send is exactly {@see WebhookEvent::getPayload()}: the
      *         signature covers those bytes
+     *
+     * @throws \InvalidArgumentException when this event cannot be signed for
+     *         this endpoint in the signer's format: a time not after the Unix
+     *         epoch, an event id or a secret the format does not allow. That
+     *         is a mistake in what the application configured or recorded,
+     *         not a delivery failure: no retry fixes it
      */
     public function sign(WebhookEvent $event, WebhookEndpoint $endpoint, DateTimeImmutable $at): array;
 }
