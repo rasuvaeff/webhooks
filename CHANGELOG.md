@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 — 2026-12-25
+
+- **Standard Webhooks.** `StandardWebhooksSigner` and `StandardWebhooksVerifier` speak the [Standard Webhooks](https://www.standardwebhooks.com) format: headers `webhook-id`, `webhook-timestamp`, `webhook-signature`, HMAC-SHA256 over `id.timestamp.payload`, signatures in base64, one per secret and separated by spaces during a key rotation. A secret is base64 with an optional `whsec_` prefix; `StandardWebhooksSigner::generateSecret()` makes one. An event id with `.` is refused in this format, because the signed message has no length prefixes and such an id lets one signature fit two messages. The header prefix is a constructor argument (`svix` for `svix-id` and so on). Asymmetric signatures are not supported and are skipped on verification. Checked against the test vector of the specification and against `standard-webhooks/standard-webhooks` in both directions (#2).
+- The package's own format (`HmacSha256Signer`, `HmacSha256Verifier`) is unchanged.
+
 ## 0.1.0 — 2026-12-24
 
 - First release under the new name. This is `rasuvaeff/yii3-webhooks` 3.0.0 moved to `rasuvaeff/webhooks`: the package never depended on Yii, and the name now says so. The namespace is `Rasuvaeff\Webhooks` (was `Rasuvaeff\Yii3Webhooks`); classes, behaviour, statuses and the signature format are unchanged. There are no class aliases, and the package declares a `conflict` with `rasuvaeff/yii3-webhooks`, so the two cannot be installed side by side. See `UPGRADE.md`. The history up to 3.0.0 stays in the [yii3-webhooks changelog](https://github.com/rasuvaeff/yii3-webhooks/blob/master/CHANGELOG.md).

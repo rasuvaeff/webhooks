@@ -24,6 +24,7 @@ composer require rasuvaeff/webhooks
 - `HmacSha256Signer` returns `X-Webhook-Id: {eventId}` and `X-Webhook-Signature: t={ts},v1={hex}` (names configurable). One secret => bytes identical to `yii3-webhooks` 2.x/3.x.
 - Several secrets (`new WebhookSecrets('new', 'old')` as the endpoint's `secret`) => one `v1` per secret, current first: zero-downtime key rotation.
 - Verify inbound: `WebhookVerifier::verify(payload, headers, secrets)` returns `?VerifiedWebhook` — `null` means reject. It never throws on a bad request. `HmacSha256Verifier` checks every `v1` against every secret; headers are matched case-insensitively; a header sent twice is rejected.
+- Standard Webhooks (https://www.standardwebhooks.com): `StandardWebhooksSigner` / `StandardWebhooksVerifier`. Headers `webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64>[ v1,<base64>]`; signed message `"{eventId}.{timestamp}.{payload}"`; secret = base64 with optional `whsec_` prefix (decoded bytes are the key; not base64 => `InvalidArgumentException` from both classes). An event id with `.` is refused: the signer throws, the verifier returns `null`. Other signature versions are skipped. `headerPrefix: 'svix'` => `svix-id` etc.
 - Use `hash_equals()` internally — never `===` for signatures.
 - The wire format of 2.x/3.x of `yii3-webhooks` is kept byte for byte; 1.x signed `"{eventId}.{timestamp}.{payload}"` and is not accepted.
 - `WebhookDelivery` stores only `endpointUrl`, never the secret — but the URL is
@@ -95,6 +96,23 @@ $verified?->signedAt; // DateTimeImmutable
 ```
 
 `WebhookSigner` / `WebhookVerifier` are the interfaces; another wire format is another pair of implementations.
+
+Standard Webhooks — the same two calls with the other pair:
+
+```php
+use Rasuvaeff\Webhooks\StandardWebhooksSigner;
+use Rasuvaeff\Webhooks\StandardWebhooksVerifier;
+
+$secret = StandardWebhooksSigner::generateSecret(); // 'whsec_<base64 of 32 random bytes>'
+$endpoint = new WebhookEndpoint(url: $url, secret: $secret);
+
+$headers = (new StandardWebhooksSigner())->sign(event: $event, endpoint: $endpoint, at: $clock->now()); // (headerPrefix: 'webhook')
+// ['webhook-id' => $event->getId(), 'webhook-timestamp' => '1614265330', 'webhook-signature' => 'v1,<base64>[ v1,<base64>]']
+// throws InvalidArgumentException: event id contains '.', or a secret is not base64
+
+$verifier = new StandardWebhooksVerifier(clock: $clock, toleranceSeconds: 300); // (headerPrefix: 'webhook')
+$verified = $verifier->verify(payload: $rawBody, headers: $request->getHeaders(), secrets: new WebhookSecrets($secret)); // ?VerifiedWebhook
+```
 
 ### Replay protection
 

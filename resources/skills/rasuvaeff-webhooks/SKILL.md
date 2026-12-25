@@ -2,7 +2,7 @@
 name: rasuvaeff-webhooks
 description: >-
   Framework-agnostic HMAC-signed webhook infrastructure with rasuvaeff/webhooks —
-  HmacSha256Signer, HmacSha256Verifier, WebhookSecrets, ReplayGuard,
+  HmacSha256Signer, HmacSha256Verifier, StandardWebhooksSigner, StandardWebhooksVerifier, WebhookSecrets, ReplayGuard,
   WebhookDelivery, WebhookRetryPolicy. Use when writing, reviewing or debugging
   webhook signing, inbound signature verification, replay protection or
   delivery retries in a project that has this package installed, or when a
@@ -34,6 +34,16 @@ retry policy for webhooks. No HTTP client dependency — you implement
    `new WebhookSecrets('new', 'old')`: the sender signs with both, and a
    receiver verifying with `HmacSha256Verifier` accepts either. A receiver that
    reads a single `v1` has to switch at the same moment as the sender.
+
+   **Standard Webhooks is a different pair, not an option.** When the other
+   side uses a Standard Webhooks library, use `StandardWebhooksSigner` and
+   `StandardWebhooksVerifier` (`webhook-id`, `webhook-timestamp`,
+   `webhook-signature: v1,<base64>`). The secret there is base64 with an
+   optional `whsec_` prefix — `StandardWebhooksSigner::generateSecret()` makes
+   one — and an event id must not contain `.`: that format has no length
+   prefixes, so the signer throws and the verifier returns `null`. Never mix
+   the pairs: a signer of one format with a verifier of the other never
+   verifies.
 
 2. **Replay protection is mandatory on inbound endpoints.** A valid signature
    alone is replayable within the timestamp tolerance. Use the event ID from

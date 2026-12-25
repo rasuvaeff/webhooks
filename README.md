@@ -140,6 +140,58 @@ are not a choice the receiver should make for the sender. The reasons for a
 refusal are deliberately not told apart — a receiver answers them all the same
 way, and the difference helps only whoever is forging the request.
 
+### Standard Webhooks
+
+When the other side uses a [Standard Webhooks](https://www.standardwebhooks.com)
+library — in any language — swap the pair. Nothing else changes: the
+dispatcher, the storages and `ReplayGuard` do not know the format.
+
+```php
+use Rasuvaeff\Webhooks\StandardWebhooksSigner;
+use Rasuvaeff\Webhooks\StandardWebhooksVerifier;
+use Rasuvaeff\Webhooks\WebhookEndpoint;
+use Rasuvaeff\Webhooks\WebhookSecrets;
+
+$endpoint = new WebhookEndpoint(
+    url: 'https://partner.example.com/webhook',
+    secret: StandardWebhooksSigner::generateSecret(), // 'whsec_<base64>'; store it, share it with the receiver
+);
+
+$headers = (new StandardWebhooksSigner())->sign(event: $event, endpoint: $endpoint, at: $clock->now());
+// [
+//     'webhook-id' => '<event id>',
+//     'webhook-timestamp' => '1614265330',
+//     'webhook-signature' => 'v1,<hmac base64>',
+// ]
+
+$verified = (new StandardWebhooksVerifier(clock: $clock))->verify(
+    payload: (string) $request->getBody(),
+    headers: $request->getHeaders(),
+    secrets: new WebhookSecrets('whsec_...'),
+);
+```
+
+What differs from the package's own format:
+
+- **The secret is base64**, optionally prefixed with `whsec_`, and the decoded
+  bytes are the key — the way the reference libraries read it, so one secret
+  string works on both sides. A secret that is not base64 is an
+  `InvalidArgumentException`, from the signer and from the verifier alike: it
+  is a configuration mistake, not a property of a request.
+- **An event id must not contain `.`** The signed message is
+  `id.timestamp.payload` with no length prefixes, so a dotted id makes one
+  signature fit two different messages. The signer throws; the verifier returns
+  `null`. `WebhookEvent::create()` without `id` gives 32 hex characters and is
+  fine.
+- **During a rotation** the header carries one `v1,<base64>` per secret,
+  separated by spaces. Signatures of other versions (the asymmetric ones) are
+  skipped; this package neither makes nor verifies them.
+- **The header prefix is a constructor argument** of both classes:
+  `headerPrefix: 'svix'` gives `svix-id`, `svix-timestamp`, `svix-signature`.
+
+The tests check both classes against the test vector of the specification and
+against `standard-webhooks/standard-webhooks` in both directions.
+
 ### Rotating a secret
 
 An endpoint can hold several secrets at once — the current one first, then the
@@ -324,6 +376,25 @@ Verifies the format `HmacSha256Signer` produces.
 | `__construct(clock, toleranceSeconds?, signatureHeader?, idHeader?)` | Default tolerance: 300s, in both directions, inclusive |
 | `verify(payload, headers, secrets)` | Compares every `v1` with every secret, using `hash_equals` |
 
+### StandardWebhooksSigner
+
+Signs `"{eventId}.{timestamp}.{payload}"` with HMAC-SHA256 and returns `webhook-id`, `webhook-timestamp` and `webhook-signature: v1,<base64>`, with one signature per secret of the endpoint, separated by spaces — the [Standard Webhooks](https://www.standardwebhooks.com) format.
+
+| Method | Description |
+|---|---|
+| `__construct(headerPrefix?)` | Default: `webhook`. A prefix that is not an HTTP field name is rejected |
+| `sign(event, endpoint, at)` | Returns the three headers. Throws `InvalidArgumentException` for an event id with `.`, a time not after the Unix epoch, or a secret that is not base64 |
+| `generateSecret()` | Static. `whsec_` and 32 random bytes in base64 |
+
+### StandardWebhooksVerifier
+
+Verifies the Standard Webhooks format, whoever sent it.
+
+| Method | Description |
+|---|---|
+| `__construct(clock, toleranceSeconds?, headerPrefix?)` | Default tolerance: 300s, in both directions, inclusive |
+| `verify(payload, headers, secrets)` | Compares every `v1` signature with every secret, using `hash_equals`; returns `null` for an event id with `.`. Throws `InvalidArgumentException` for a secret that is not base64 |
+
 ### VerifiedWebhook
 
 | Property | Description |
@@ -454,6 +525,7 @@ Test-only `WebhookDeliveryStorage` implementation, with the same claim and fenci
   property: concatenating variable-length components with a separator that can
   occur inside them lets an intercepted delivery be re-framed around the same
   signature, with a different payload and a different replay-guard nonce.
+- The Standard Webhooks message has no length prefixes. `StandardWebhooksSigner` and `StandardWebhooksVerifier` restore the one-triple property by refusing an event id that contains `.`.
 - `WebhookDelivery` stores only the endpoint URL, never the secret. Credentials
   in the URL are rejected for that reason — the URL is stored verbatim on every
   delivery row; use `headers` for authentication.
