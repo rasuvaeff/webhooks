@@ -287,7 +287,8 @@ final class HmacSha256SignerTest
             'payload' => Gen::string(),
             'secret' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !#$%&()*+,-./:;<=>?@[]^_{|}~', minLength: 1, maxLength: 48),
             'timestamp' => Gen::intBetween(1, 4_000_000_000),
-            'eventId' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !#$%&()*+,-./:;<=>?@[]^_{|}~', minLength: 1, maxLength: 48),
+            // every printable character an id may hold; a space is allowed only inside one
+            'eventId' => Gen::stringFrom(alphabet: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&()*+,-./:;<=>?@[]^_{|}~', minLength: 1, maxLength: 48),
         ];
     }
 

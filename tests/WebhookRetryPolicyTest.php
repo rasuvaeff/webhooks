@@ -205,7 +205,7 @@ final class WebhookRetryPolicyTest
 
     public function exponentialDoublesDelayByAttempt(): void
     {
-        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, cap: 3600);
+        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, capSeconds: 3600);
 
         Assert::same($policy->nextDelaySeconds(1), 10);
         Assert::same($policy->nextDelaySeconds(2), 20);
@@ -215,7 +215,7 @@ final class WebhookRetryPolicyTest
 
     public function exponentialRespectsCapSeconds(): void
     {
-        $policy = WebhookRetryPolicy::exponential(maxAttempts: 10, baseSeconds: 10, cap: 30);
+        $policy = WebhookRetryPolicy::exponential(maxAttempts: 10, baseSeconds: 10, capSeconds: 30);
 
         Assert::same($policy->nextDelaySeconds(1), 10);
         Assert::same($policy->nextDelaySeconds(2), 20);
@@ -225,7 +225,7 @@ final class WebhookRetryPolicyTest
 
     public function exponentialIsReadyAfterBaseDelay(): void
     {
-        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, cap: 3600);
+        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, capSeconds: 3600);
         $lastAttempt = new DateTimeImmutable('2026-06-01 12:00:00');
 
         $delivery = $this->delivery(attempts: 1, lastAttemptAt: $lastAttempt);
@@ -239,7 +239,7 @@ final class WebhookRetryPolicyTest
 
     public function exponentialGrowsDelayOnSubsequentAttempts(): void
     {
-        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, cap: 3600);
+        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, capSeconds: 3600);
         $lastAttempt = new DateTimeImmutable('2026-06-01 12:00:00');
 
         $delivery = $this->delivery(attempts: 2, lastAttemptAt: $lastAttempt);
@@ -255,7 +255,7 @@ final class WebhookRetryPolicyTest
     public function throwsWhenCapLessThanBase(): void
     {
         try {
-            WebhookRetryPolicy::exponential(baseSeconds: 10, cap: 5);
+            WebhookRetryPolicy::exponential(baseSeconds: 10, capSeconds: 5);
             Assert::fail('Expected InvalidArgumentException');
         } catch (InvalidArgumentException $e) {
             Assert::string($e->getMessage())->contains('Cap seconds must be >= base delay seconds');
@@ -275,7 +275,7 @@ final class WebhookRetryPolicyTest
     public function nextDelayRoundsToNearestWhenFractionalPartIsLessThanHalf(): void
     {
         // 7 * 1.3^3 = 15.379 → round() = 15, ceil() = 16, floor() = 15
-        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 7, cap: 100, multiplier: 1.3);
+        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 7, capSeconds: 100, multiplier: 1.3);
 
         Assert::same($policy->nextDelaySeconds(4), 15);
     }
@@ -283,7 +283,7 @@ final class WebhookRetryPolicyTest
     public function nextDelayRoundsUpWhenFractionalPartIsHalf(): void
     {
         // 10 * 1.5^2 = 22.5 → round() = 23, floor() = 22
-        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, cap: 3600, multiplier: 1.5);
+        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, capSeconds: 3600, multiplier: 1.5);
 
         Assert::same($policy->nextDelaySeconds(3), 23);
     }
@@ -302,7 +302,7 @@ final class WebhookRetryPolicyTest
         $policy = WebhookRetryPolicy::exponential(
             maxAttempts: $maxAttempts,
             baseSeconds: $baseSeconds,
-            cap: $baseSeconds + $capExtra,
+            capSeconds: $baseSeconds + $capExtra,
             multiplier: $multiplier,
         );
         $delay = $policy->nextDelaySeconds($attempts);
@@ -355,7 +355,7 @@ final class WebhookRetryPolicyTest
         $policy = WebhookRetryPolicy::exponential(
             maxAttempts: $maxAttempts,
             baseSeconds: $baseSeconds,
-            cap: $cap,
+            capSeconds: $cap,
             multiplier: $multiplier,
         );
         $delay = $policy->nextDelaySeconds($attempts);
@@ -370,7 +370,7 @@ final class WebhookRetryPolicyTest
 
     public function nextDelayIsCappedWhenTheExponentialOverflows(): void
     {
-        $policy = WebhookRetryPolicy::exponential(maxAttempts: 100, baseSeconds: 3_600, cap: 7_200);
+        $policy = WebhookRetryPolicy::exponential(maxAttempts: 100, baseSeconds: 3_600, capSeconds: 7_200);
 
         Assert::same($policy->nextDelaySeconds(80), 7_200);
     }
@@ -382,7 +382,7 @@ final class WebhookRetryPolicyTest
      */
     public function isReadyForRetryStaysWithinTheCapWhenTheExponentialOverflows(): void
     {
-        $policy = WebhookRetryPolicy::exponential(maxAttempts: 100, baseSeconds: 3_600, cap: 7_200);
+        $policy = WebhookRetryPolicy::exponential(maxAttempts: 100, baseSeconds: 3_600, capSeconds: 7_200);
         $delivery = $this->delivery(attempts: 80, lastAttemptAt: new DateTimeImmutable('2026-01-01 00:00:00'));
 
         Assert::false($policy->isReadyForRetry($delivery, new DateTimeImmutable('2026-01-01 01:00:00')));
@@ -393,7 +393,7 @@ final class WebhookRetryPolicyTest
 
     public function readyThresholdsMapAttemptCountsToBoundaries(): void
     {
-        $policy = WebhookRetryPolicy::exponential(maxAttempts: 4, baseSeconds: 60, cap: 600);
+        $policy = WebhookRetryPolicy::exponential(maxAttempts: 4, baseSeconds: 60, capSeconds: 600);
 
         $thresholds = $policy->readyThresholds(new DateTimeImmutable('2026-08-22 12:00:00'));
 
@@ -415,7 +415,7 @@ final class WebhookRetryPolicyTest
 
     public function readyThresholdsStopAtTheCap(): void
     {
-        $policy = WebhookRetryPolicy::exponential(maxAttempts: 10, baseSeconds: 60, cap: 120);
+        $policy = WebhookRetryPolicy::exponential(maxAttempts: 10, baseSeconds: 60, capSeconds: 120);
 
         // delays are 60, 120, 120, ... — the map ends at the first capped one
         Assert::same(array_keys($policy->readyThresholds(new DateTimeImmutable('2026-08-22 12:00:00'))), [1, 2]);
@@ -436,7 +436,7 @@ final class WebhookRetryPolicyTest
     #[Property(runs: 300)]
     public function readyThresholdsAgreeWithIsReadyForRetry(int $attempts, int $agoSeconds): void
     {
-        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 30, cap: 240);
+        $policy = WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 30, capSeconds: 240);
         $now = new DateTimeImmutable('2026-08-22 12:00:00');
         $lastAttemptAt = $now->modify('-' . $agoSeconds . ' seconds');
         $delivery = $this->delivery(attempts: $attempts, lastAttemptAt: $lastAttemptAt);

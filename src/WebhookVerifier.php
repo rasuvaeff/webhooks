@@ -30,6 +30,11 @@ interface WebhookVerifier
      * @param array<array-key, string|list<string>> $headers the request headers,
      *        as `$request->getHeaders()` of PSR-7 returns them or as a plain
      *        name => value map; names are matched case-insensitively
+     *
+     * @throws \InvalidArgumentException when the secrets cannot be used in
+     *         the verifier's format. That is a mistake in the receiver's
+     *         configuration, reported whatever the request looks like — never
+     *         a property of the request
      */
     public function verify(
         string $payload,

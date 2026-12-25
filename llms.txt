@@ -10,10 +10,13 @@ composer require rasuvaeff/webhooks
 
 - Event id goes to the receiver as `X-Webhook-Id` and is their dedup key:
   pass `id:` (the domain event's id) when the webhook mirrors one, otherwise a
-  republish arrives under a new id. Omitted => 32 random hex chars.
+  republish arrives under a new id. Omitted => 32 random hex chars. An id is
+  1-255 printable ASCII characters with no space at either end, or
+  `InvalidArgumentException`: it travels in a header and is signed.
 - No id generator is bound: `WebhookDispatcher` is an interface, so the app
-  owns id policy. `WebhookDelivery::create(id:)` exists too — keep it <= 32
-  chars, the column width in yii3-webhooks-db.
+  owns id policy. `WebhookDelivery::create(id:)` exists too — the core does
+  not limit it, the bundled storages (webhooks-pdo, yii3-webhooks-db) hold 32
+  characters.
 
 - Sign outbound: `WebhookSigner::sign(event, endpoint, at)` → `array<header name, value>`. The signer owns the wire format, header names included; a dispatcher copies the headers onto the request. A retry is signed anew.
 - Canonical message: `"{len(eventId)}.{eventId}.{timestamp}.{len(payload)}.{payload}"`,
@@ -21,12 +24,11 @@ composer require rasuvaeff/webhooks
   keeps it canonical — `.` is legal inside an event id, and without them one
   signed string parses into several different triples (an intercepted delivery
   could be re-framed around the same signature).
-- `HmacSha256Signer` returns `X-Webhook-Id: {eventId}` and `X-Webhook-Signature: t={ts},v1={hex}` (names configurable). One secret => bytes identical to `yii3-webhooks` 2.x/3.x.
+- `HmacSha256Signer` returns `X-Webhook-Id: {eventId}` and `X-Webhook-Signature: t={ts},v1={hex}` (names configurable). With one secret the header is exactly `t={ts},v1={hex}`; that form is frozen.
 - Several secrets (`new WebhookSecrets('new', 'old')` as the endpoint's `secret`) => one `v1` per secret, current first: zero-downtime key rotation.
 - Verify inbound: `WebhookVerifier::verify(payload, headers, secrets)` returns `?VerifiedWebhook` — `null` means reject. It never throws on a bad request. `HmacSha256Verifier` checks every `v1` against every secret; headers are matched case-insensitively; a header sent twice is rejected.
 - Standard Webhooks (https://www.standardwebhooks.com): `StandardWebhooksSigner` / `StandardWebhooksVerifier`. Headers `webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64>[ v1,<base64>]`; signed message `"{eventId}.{timestamp}.{payload}"`; secret = base64 with optional `whsec_` prefix (decoded bytes are the key; not base64 => `InvalidArgumentException` from both classes). An event id with `.` is refused: the signer throws, the verifier returns `null`. Other signature versions are skipped. `headerPrefix: 'svix'` => `svix-id` etc.
 - Use `hash_equals()` internally — never `===` for signatures.
-- The wire format of 2.x/3.x of `yii3-webhooks` is kept byte for byte; 1.x signed `"{eventId}.{timestamp}.{payload}"` and is not accepted.
 - `WebhookDelivery` stores only `endpointUrl`, never the secret — but the URL is
   itself sensitive and NOT safe to log as-is: a query string is accepted and
   stored verbatim, so `https://host/hook?token=…` puts the receiver's credential
@@ -134,7 +136,7 @@ use Rasuvaeff\Webhooks\WebhookRetryPolicy;
 
 $storage = new InMemoryDeliveryStorage();
 $policy = WebhookRetryPolicy::fixed(maxAttempts: 3, delaySeconds: 60);
-// or: WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, cap: 3600)
+// or: WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, capSeconds: 3600)
 
 $delivery = WebhookDelivery::create(event: $event, endpoint: $endpoint); // + optional createdAt:, id:
 $storage->save($delivery);
@@ -186,8 +188,12 @@ claimed too — only the caller can mark them `Failed`.
 Claims are fenced: each copy from `claimReady()` carries its lease's token
 (`$delivery->getClaimToken()`, kept by `withAttempt()`/`withStatus()`). Once
 another worker has claimed the delivery, a late worker's `save()`,
-`markDelivered()`, `markFailed()` and `releaseClaim()` are dropped, so a lease
-overrun costs one duplicate POST and nothing else. Pass the claimed copy to
+`markDelivered()`, `markFailed()` and `releaseClaim()` are dropped and answer
+`false` (all four return `bool`: true = the write landed), so a lease overrun
+costs one duplicate POST and nothing else — log a `false`, it means
+`leaseSeconds` is shorter than the slowest attempt. `leaseSeconds` is the age
+at which a claim may take a lease over; the claimer's value decides, so every
+worker of a queue must use the same one. A `limit` below 1 claims/lists nothing. Pass the claimed copy to
 those calls and save before releasing. Copies without a token (created, from
 `findPending()`/`getById()`) are not fenced. Implementing the storage:
 store a token per `claimReady()` call, return `withClaimToken($token)` copies,

@@ -15,9 +15,18 @@ namespace Rasuvaeff\Webhooks;
  * `Delivered`. It writes nothing to a storage — the caller persists the result
  * with `save()`, `markDelivered()` or `markFailed()`.
  *
- * Creating the record inside the dispatcher, as earlier versions did, made a
- * retry indistinguishable from a first attempt: every re-send produced a second
- * delivery row instead of a second attempt on the first.
+ * A failed attempt normally comes back still `Pending`: whether it is retried
+ * is the caller's retry policy. A dispatcher may return it as `Failed` when no
+ * retry can change the answer — the receiver said `410 Gone`, say — and the
+ * caller then records the failure without consulting the policy.
+ *
+ * A dispatcher does not create the record: one that did would make a retry
+ * indistinguishable from a first attempt, every re-send a second delivery row
+ * instead of a second attempt on the first.
+ *
+ * What a {@see WebhookSigner} throws for an event or an endpoint it cannot
+ * sign — a configuration error, see there — is not a failed attempt, and a
+ * dispatcher lets it through.
  *
  * @api
  */

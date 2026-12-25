@@ -1,5 +1,33 @@
 # Upgrade guide
 
+## 0.1 → 1.0
+
+### Writes of `WebhookDeliveryStorage` return `bool`
+
+`save()`, `markDelivered()` and `markFailed()` answer whether the write landed,
+as `releaseClaim()` already did. Callers need no change; a worker should log a
+`false` — it means the lease was taken over while it was delivering.
+
+If you implement the interface, change the three return types and return
+whether a row was written: `false` for a copy whose claim token is no longer
+the current one, and for `mark*()` also when the delivery is not pending. Take
+the updated storage package rather than patching: `rasuvaeff/webhooks-pdo`,
+`rasuvaeff/yii3-webhooks-db`.
+
+A `limit` below 1 now claims and lists nothing in every implementation.
+
+### An event id is validated
+
+`WebhookEvent` accepts 1 to 255 printable ASCII characters with no space at
+either end and throws `InvalidArgumentException` for anything else. Hex ids,
+UUIDs, ULIDs and ids like `order.created:42` are unaffected. An id with a line
+break, a tab, a non-ASCII character or a space at an end was accepted before
+and could not be delivered correctly.
+
+### `WebhookRetryPolicy::exponential(cap:)` is `capSeconds:`
+
+Rename the named argument. Positional calls are unaffected.
+
 ## From `rasuvaeff/yii3-webhooks` 3.0.0 to `rasuvaeff/webhooks`
 
 The package was renamed; the code is the same.

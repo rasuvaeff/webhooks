@@ -83,10 +83,28 @@ make release-check
   id-generator interface (unlike `outbox`): `WebhookDispatcher` is an
   interface, so no object in this package could hold one — the application owns
   id policy and the README shows the wrapper-factory recipe.
-- **Delivery ids must stay within 32 characters** — the `id` column width in
-  `yii3-webhooks-db`. Nothing derives meaning from the id's shape (the storage
-  uses it only as an equality condition), so `create(id: ...)` is pure
-  convenience, but the ceiling is real.
+- **The core does not limit a delivery id; a storage does** — `webhooks-pdo`
+  and `yii3-webhooks-db` hold 32 characters. Nothing derives meaning from the
+  id's shape (the storage uses it only as an equality condition), so
+  `create(id: ...)` is pure convenience. Do not move that limit into the core:
+  it is a column width, not a property of a delivery.
+- **An event id is validated, because of where it goes** (1.0): 1–255
+  printable ASCII characters, a space only inside. It is a header value, part
+  of the signed message and the receiver's nonce. A line break would end the
+  header; a space at an end is signed by the sender and trimmed in transit, so
+  the receiver computes another MAC and the delivery never verifies — with no
+  error on the sender's side. Loosening the rule brings that silent failure
+  back.
+- **Every write of `WebhookDeliveryStorage` answers `bool`** (1.0): `save()`,
+  `markDelivered()`, `markFailed()` and `releaseClaim()` say whether the write
+  landed. They always dropped a stale write silently; the answer is how a
+  worker learns its lease was taken over. `save()` of a copy without a token
+  is always `true`. Do not turn a `false` into an exception: it is the
+  expected outcome of a lease overrun, not a storage failure.
+- **`leaseSeconds` is a staleness threshold of the claimer, not a duration of
+  the holder.** A storage records when a lease was taken, so the worker that
+  claims decides how old is old enough. The interface says so; do not document
+  it again as "how long the claim holds".
 - Canonical message for signing:
   `"{strlen(eventId)}.{eventId}.{timestamp}.{strlen(payload)}.{payload}"`, where
   `eventId` is sent as the `X-Webhook-Id` header and `payload` is the exact raw

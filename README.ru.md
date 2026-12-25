@@ -85,7 +85,14 @@ $event = WebhookEvent::create(
 );
 ```
 
-Без `id` он остаётся 32 случайными hex-символами, как и в прошлых версиях.
+Без `id` это 32 случайных hex-символа.
+
+Id — от 1 до 255 печатных символов ASCII без пробела в начале и в конце; всё
+остальное даёт `InvalidArgumentException`. Id уходит в HTTP-заголовке, входит в
+подписываемую строку и служит получателю nonce против повторов: перевод строки
+оборвал бы заголовок, а пробел с края отправитель подпишет, но по дороге он
+будет обрезан, и такая доставка не пройдёт проверку никогда. UUID, ULID и
+`order.created:42` подходят.
 
 В отличие от [rasuvaeff/outbox](https://github.com/rasuvaeff/outbox),
 этот пакет не биндит генератор id: `WebhookDispatcher` — интерфейс, и объект,
@@ -110,8 +117,9 @@ final readonly class EventFactory
 ```
 
 `WebhookDelivery::create()` тоже принимает `id` — для приложений, которые сами
-генерируют идентификаторы записей о доставке. Держите их в пределах 32
-символов: такова ширина колонки в `rasuvaeff/yii3-webhooks-db`.
+генерируют идентификаторы записей о доставке. Ядро его не ограничивает,
+ограничивает хранилище: `rasuvaeff/webhooks-pdo` и `rasuvaeff/yii3-webhooks-db`
+вмещают 32 символа.
 
 ### Верификация входящего webhook-а
 
@@ -218,8 +226,8 @@ $verified = $verifier->verify($body, $headers, new WebhookSecrets('whsec_new', '
 2. получатель переходит на новый секрет (или принимает оба);
 3. отправитель убирает старый секрет.
 
-Получатель, читающий один `v1`, — `rasuvaeff/yii3-webhooks` 3.x и старше брал
-последний — на шаге 1 проверяет только по старому секрету и перестаёт
+Получатель, читающий один `v1` и берущий последний, на шаге 1 проверяет
+только по старому секрету и перестаёт
 работать, как только перейдёт на новый. С таким получателем меняйте секрет на
 обеих сторонах одновременно.
 
@@ -240,6 +248,13 @@ if ($verified !== null) {
 }
 ```
 
+Nonce нужен, пока его подпись ещё проходит проверку, — это допуск проверяющего,
+по умолчанию 300 секунд в обе стороны. Чистите хранилище nonce по расписанию,
+но не удаляйте nonce моложе **двух допусков**: удалите раньше, и тот же запрос
+пройдёт снова. Решение принимайте одним вызовом `accept()`; проверка через
+`isReplayed()` с последующим принятием пропустит две копии одного запроса между
+двумя вызовами.
+
 ### Отслеживание доставок
 
 ```php
@@ -249,7 +264,7 @@ use Rasuvaeff\Webhooks\WebhookRetryPolicy;
 
 $storage = new InMemoryDeliveryStorage();
 $policy = WebhookRetryPolicy::fixed(maxAttempts: 3, delaySeconds: 60);
-// or: WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, cap: 3600)
+// or: WebhookRetryPolicy::exponential(maxAttempts: 5, baseSeconds: 10, capSeconds: 3600)
 
 $delivery = WebhookDelivery::create(event: $event, endpoint: $endpoint);
 $storage->save($delivery);
@@ -283,19 +298,36 @@ foreach ($batch as $claimed) {
     $delivery = $dispatcher->dispatch($event, $endpoint, $claimed);
 
     if ($delivery->getStatus() === WebhookDeliveryStatus::Delivered) {
-        $storage->markDelivered($delivery);
+        $landed = $storage->markDelivered($delivery);
     } elseif (!$policy->shouldRetry($delivery)) {
-        $storage->markFailed($delivery);
+        $landed = $storage->markFailed($delivery);
     } else {
-        $storage->save($delivery);         // the attempt and its error
-        $storage->releaseClaim($delivery); // claimable again once the backoff allows
+        $landed = $storage->save($delivery);   // the attempt and its error
+        $storage->releaseClaim($delivery);     // claimable again once the backoff allows
+    }
+
+    if (!$landed) {
+        // the lease was taken over while this worker was delivering: another
+        // worker holds the delivery now, and the receiver may get it twice
+        $logger->warning('Webhook delivery lease was lost', ['delivery' => $delivery->getId()]);
     }
 }
 ```
 
+Каждая запись отвечает, состоялась ли она. `false` значит, что хранилище её
+отбросило: копия несёт токен захвата, который уже не текущий, или — для
+`markDelivered()` / `markFailed()` — доставка уже не в `Pending`. С хранилищем
+при этом всё в порядке; это сигнал, что `leaseSeconds` меньше самой долгой
+попытки.
+
+Диспетчер может вернуть доставку и со статусом `Failed` — для ответа, который
+повтор не изменит, например `410 Gone`. Цикл выше это обрабатывает:
+`shouldRetry()` ложен для доставки не в `Pending`, и она уходит в
+`markFailed()`.
+
 `dispatch()` записывает попытку на той доставке, которую получил, — захваченной, — поэтому повтор становится второй попыткой той же записи, а не второй записью. Токен захвата переходит с ней через `withAttempt()` и `withStatus()`.
 
-`leaseSeconds` должен быть больше самой долгой попытки доставки: если захват истечёт, пока worker ещё доставляет, второй worker возьмёт ту же доставку и получатель увидит её дважды. Этим дубликатом цена и ограничивается: каждая захваченная копия несёт токен своего захвата, и когда доставку взял другой worker, `save()`, `markDelivered()`, `markFailed()` и `releaseClaim()` опоздавшего отбрасываются — он не может ни снять чужой захват, ни откатить счётчик попыток. Сохраняйте перед освобождением, и каждую захваченную доставку нужно пометить или освободить, иначе она будет ждать весь срок захвата.
+`leaseSeconds` — насколько старым должен быть захват, чтобы его можно было перехватить. Хранилище помнит, когда захват взят, а не когда он кончается, поэтому решает значение того worker-а, который захватывает: задавайте всем worker-ам одной очереди одно и то же. Оно должно быть больше самой долгой попытки доставки: если захват истечёт, пока worker ещё доставляет, второй worker возьмёт ту же доставку и получатель увидит её дважды. Этим дубликатом цена и ограничивается: каждая захваченная копия несёт токен своего захвата, и когда доставку взял другой worker, `save()`, `markDelivered()`, `markFailed()` и `releaseClaim()` опоздавшего отбрасываются — он не может ни снять чужой захват, ни откатить счётчик попыток. Сохраняйте перед освобождением, и каждую захваченную доставку нужно пометить или освободить, иначе она будет ждать весь срок захвата.
 
 `WebhookDelivery` несёт id события, его тип и адрес — но не payload и не секрет эндпоинта. Это сделано намеренно: payload-ы большие, а секретам не место рядом с таблицей, которую читают ради статуса доставки. Поэтому worker-у нужны две собственные выборки, и обе лучше делать на батч, а не на доставку:
 
@@ -310,8 +342,8 @@ foreach ($batch as $claimed) {
 
 | Метод | Описание |
 |---|---|
-| `create(type, payload, occurredAt?, id?)` | Фабрика; `id` — идентификатор доменного события, без него → 32-символьный hex |
-| `getId()` | 32-символьный hex ID |
+| `create(type, payload, occurredAt?, id?)` | Фабрика; `id` — идентификатор доменного события, без него → 32-символьный hex. От 1 до 255 печатных символов ASCII, без пробела с краёв |
+| `getId()` | Переданный id или сгенерированный 32-символьный hex |
 | `getType()` | Строковый тип события |
 | `getPayload()` | Сырые байты payload-а для подписания и доставки |
 | `getOccurredAt()` | `DateTimeImmutable` |
@@ -364,7 +396,7 @@ Host сравнивается так, как его видит резолвер:
 
 Префиксы длины делают сообщение каноническим: `.` допустима внутри id события, и без них одна подписанная строка разбиралась бы в несколько разных троек (eventId, timestamp, payload), а перехваченную доставку можно было бы пересобрать под той же подписью.
 
-С одним секретом байты на проводе те же, что у `rasuvaeff/yii3-webhooks` 2.x и 3.x: получателям ничего менять не нужно.
+С одним секретом заголовок — `t=<unix time>,v1=<hex>` и больше ничего; этот вид заморожен, и уже работающим получателям (в том числе на `rasuvaeff/yii3-webhooks` 2.x и 3.x) ничего менять не нужно.
 
 | Метод | Описание |
 |---|---|
@@ -419,8 +451,8 @@ Host сравнивается так, как его видит резолвер:
 | Метод | Описание |
 |---|---|
 | `fixed(maxAttempts?, delaySeconds?)` | Постоянная задержка; по умолчанию: 3 попытки, 60 с |
-| `exponential(maxAttempts?, baseSeconds?, cap?, multiplier?)` | Удваивающаяся задержка; по умолчанию: 5 попыток, base 10 с, cap 3600 с |
-| `getMaxAttempts()` | Максимум попыток retry |
+| `exponential(maxAttempts?, baseSeconds?, capSeconds?, multiplier?)` | Удваивающаяся задержка; по умолчанию: 5 попыток, base 10 с, cap 3600 с |
+| `getMaxAttempts()` | Всего попыток, включая первую |
 | `nextDelaySeconds(attempts)` | Задержка перед следующей попыткой; `attempts` = текущее количество попыток |
 | `shouldRetry(delivery)` | Возвращает `true`, если статус `Pending` и `attempts < maxAttempts` |
 | `isReadyForRetry(delivery, now)` | Возвращает `true`, когда задержка истекла |
@@ -430,8 +462,8 @@ Host сравнивается так, как его видит резолвер:
 
 | Метод | Описание |
 |---|---|
-| `create(event, endpoint, createdAt?, id?)` | Фабрика; хранит только URL (без секрета). `id` — не длиннее 32 символов (ширина колонки в БД) |
-| `getId()` | 32-символьный hex ID |
+| `create(event, endpoint, createdAt?, id?)` | Фабрика; хранит только URL (без секрета). Без `id` → 32-символьный hex; готовые хранилища вмещают 32 символа |
+| `getId()` | Переданный id или сгенерированный 32-символьный hex |
 | `getEventId()` | ID исходного события |
 | `getEventType()` | Тип исходного события |
 | `getEndpointUrl()` | URL эндпоинта |
@@ -447,16 +479,16 @@ Host сравнивается так, как его видит резолвер:
 
 ### WebhookDeliveryStorage
 
-Интерфейс бэкендов хранения. В ядре есть `InMemoryDeliveryStorage` для тестов; постоянное хранилище — `rasuvaeff/yii3-webhooks-db`.
+Интерфейс бэкендов хранения. В ядре есть `InMemoryDeliveryStorage` для тестов; постоянные хранилища — `rasuvaeff/webhooks-pdo` (чистый PDO) и `rasuvaeff/yii3-webhooks-db` (Yii DB), а `rasuvaeff/webhooks-testing` проверяет хранилище на соответствие контракту.
 
 | Метод | Описание |
 |---|---|
-| `save(delivery)` | Сохраняет новую доставку или обновляет состояние попыток уже сохранённой — но не её статус |
+| `save(delivery)` | Сохраняет новую доставку или обновляет состояние попыток уже сохранённой — но не её статус. `false`, если захват копии уже не текущий и ничего не записано |
 | `findPending(limit)` | Возвращает доставки в `Pending`, готовые или нет, захваченные или нет. Для дашбордов, не для worker-ов |
-| `claimReady(now, readyThresholds, maxAttempts, leaseSeconds?, limit?)` | Захватывает доставки, готовые к следующей попытке, пропуская те, что ещё ждут backoff |
+| `claimReady(now, readyThresholds, maxAttempts, leaseSeconds?, limit?)` | Захватывает доставки, готовые к следующей попытке, пропуская те, что ещё ждут backoff. `limit` меньше 1 не захватывает ничего |
 | `releaseClaim(delivery)` | Досрочно возвращает захват; `true`, если захват был снят |
-| `markDelivered(delivery)` | Помечает доставку доставленной, если она ещё `Pending` |
-| `markFailed(delivery)` | Помечает доставку неудачной, если она ещё `Pending` |
+| `markDelivered(delivery)` | Помечает доставку доставленной, если она ещё `Pending`; `true`, если пометил |
+| `markFailed(delivery)` | Помечает доставку неудачной, если она ещё `Pending`; `true`, если пометил |
 | `getById(id)` | Загружает доставку по ID |
 
 Статус уже существующей доставки `save()` намеренно не пишет: иначе worker с устаревшей копией вернул бы завершённую доставку в `Pending` и доставил тот же webhook снова. Статус пишут только `markDelivered()` и `markFailed()` — захват к ним не относится.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.0 — 2026-12-25
+
+The public API is frozen from here on. See UPGRADE.md.
+
+- **Breaking: `WebhookDeliveryStorage::save()`, `markDelivered()` and `markFailed()` return `bool`** — whether the write landed. They have always dropped a write whose claim token is no longer the current lease, and `mark*()` one for a delivery that is no longer pending, but only `releaseClaim()` said so. A worker can now see that its lease was taken over and the webhook may be delivered twice.
+- **Breaking: an event id is validated.** `WebhookEvent` takes 1 to 255 printable ASCII characters with no space at either end. The id leaves in an HTTP header, is part of the signed message and is the receiver's replay nonce: a line break ended the header, and a space at an end was signed by the sender and trimmed in transit, so the delivery never verified — without any error on the sender's side.
+- **Breaking: `WebhookRetryPolicy::exponential(capSeconds:)`**, was `cap:` — the only duration without the suffix.
+- A `limit` below 1 claims and lists nothing; `InMemoryDeliveryStorage` used to treat a negative one as "all but the last".
+- Documentation: `leaseSeconds` is described as what it is — how old a lease has to be before the claiming worker may take it over, so every worker of a queue needs the same value; a nonce must be kept for at least twice the verifier's tolerance; a dispatcher may return a delivery as `Failed` for an answer no retry will change; `WebhookSigner` and `WebhookVerifier` say what they throw for a configuration error. `rasuvaeff/webhooks-pdo` and `rasuvaeff/webhooks-testing` are named next to the Yii storage, and the limit of 32 characters for a delivery id is described as the storages' own.
+
 ## 0.1.1 — 2026-12-25
 
 - **Standard Webhooks.** `StandardWebhooksSigner` and `StandardWebhooksVerifier` speak the [Standard Webhooks](https://www.standardwebhooks.com) format: headers `webhook-id`, `webhook-timestamp`, `webhook-signature`, HMAC-SHA256 over `id.timestamp.payload`, signatures in base64, one per secret and separated by spaces during a key rotation. A secret is base64 with an optional `whsec_` prefix; `StandardWebhooksSigner::generateSecret()` makes one. An event id with `.` is refused in this format, because the signed message has no length prefixes and such an id lets one signature fit two messages. The header prefix is a constructor argument (`svix` for `svix-id` and so on). Asymmetric signatures are not supported and are skipped on verification. Checked against the test vector of the specification and against `standard-webhooks/standard-webhooks` in both directions (#2).

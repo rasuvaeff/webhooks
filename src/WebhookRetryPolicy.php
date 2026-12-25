@@ -50,14 +50,14 @@ final readonly class WebhookRetryPolicy
     public static function exponential(
         int $maxAttempts = 5,
         int $baseSeconds = 10,
-        int $cap = 3600,
+        int $capSeconds = 3600,
         float $multiplier = 2.0,
     ): self {
         return new self(
             maxAttempts: $maxAttempts,
             baseDelaySeconds: $baseSeconds,
             multiplier: $multiplier,
-            capSeconds: $cap,
+            capSeconds: $capSeconds,
         );
     }
 

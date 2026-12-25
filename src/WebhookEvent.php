@@ -12,6 +12,11 @@ use InvalidArgumentException;
  */
 final readonly class WebhookEvent
 {
+    public const int MAX_ID_LENGTH = 255;
+
+    /** Printable ASCII, a space allowed only inside; 255 characters at most. */
+    private const string ID_PATTERN = '/^[\x21-\x7E](?:[\x20-\x7E]{0,253}[\x21-\x7E])?\z/';
+
     public function __construct(
         private string $id,
         private string $type,
@@ -20,6 +25,18 @@ final readonly class WebhookEvent
     ) {
         if ($id === '') {
             throw new InvalidArgumentException('Event id must not be empty');
+        }
+
+        // The id leaves in an HTTP header, is part of what is signed, and is
+        // the receiver's replay nonce. A line break would end the header; a
+        // space at either end is signed here and trimmed by whatever carries
+        // the header, so the receiver computes another signature and the
+        // delivery never verifies; and a storage holds a nonce of this length.
+        if (preg_match(self::ID_PATTERN, $id) !== 1) {
+            throw new InvalidArgumentException(sprintf(
+                'Event id must be 1 to %d printable ASCII characters with no space at either end',
+                self::MAX_ID_LENGTH,
+            ));
         }
 
         if ($type === '') {
