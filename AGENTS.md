@@ -19,6 +19,10 @@ Public API:
 - `HmacSha256Verifier` — verifies what `HmacSha256Signer` produces: timestamp tolerance + every `v1` against every secret
 - `VerifiedWebhook` — the signed event id and time
 - `HmacSignatureHeader` — `@internal`: the `t=…,v1=…` header and the canonical HMAC
+- `StandardWebhooksSigner`, `StandardWebhooksVerifier` — the Standard Webhooks
+  format: `webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64>`
+- `StandardWebhooksFormat` — `@internal`: header names, key of a secret, the
+  signed message of that format
 - `WebhookDelivery` — delivery attempt record (no secret stored; the endpoint
   URL it does store is still sensitive — see Invariants)
 - `WebhookDeliveryStatus` — enum: `Pending`, `Delivered`, `Failed`
@@ -145,6 +149,19 @@ make release-check
   Missing, repeated or malformed headers, a timestamp out of tolerance and a
   wrong signature all return `null`. A repeated id or signature header is
   refused rather than "first one wins".
+- **Standard Webhooks: no dot in the event id, base64 secrets.** The message
+  `id.timestamp.payload` has no length prefixes, so `StandardWebhooksSigner`
+  throws on an id with `.` and `StandardWebhooksVerifier` returns `null` — do
+  not relax either: `order.1` at time 2 and `order` at time 1 with a payload
+  starting `2.` are the same signed bytes. A secret is base64 with an optional
+  `whsec_` prefix, read the way the reference libraries read it; a secret that
+  is not base64 throws from both classes, the verifier included — that is a
+  configuration error and the one case a verifier throws, before it looks at
+  the request. `StandardWebhooksSignerTest::theSpecificationVectorIsReproduced`
+  pins the specification's vector and `StandardWebhooksInteropTest` runs both
+  directions against `standard-webhooks/standard-webhooks` (a dev dependency
+  for that reason; it reads the system clock, so those tests sign at `time()`).
+  Asymmetric signatures (`v1a`) are skipped, not verified.
 - **`dispatch()` must not create the delivery.** It records an attempt on the
   one it is given; creating one inside made every retry a second record.
 - Signature comparison MUST use `hash_equals()` — never `===`.

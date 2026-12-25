@@ -142,6 +142,58 @@ $verified->signedAt; // DateTimeImmutable
 Причины отказа намеренно не различаются: получатель отвечает на них одинаково,
 а разница полезна только тому, кто подделывает запрос.
 
+### Standard Webhooks
+
+Если другая сторона работает с библиотекой [Standard Webhooks](https://www.standardwebhooks.com)
+на любом языке, замените пару классов. Больше ничего не меняется: диспетчер,
+хранилища и `ReplayGuard` о формате не знают.
+
+```php
+use Rasuvaeff\Webhooks\StandardWebhooksSigner;
+use Rasuvaeff\Webhooks\StandardWebhooksVerifier;
+use Rasuvaeff\Webhooks\WebhookEndpoint;
+use Rasuvaeff\Webhooks\WebhookSecrets;
+
+$endpoint = new WebhookEndpoint(
+    url: 'https://partner.example.com/webhook',
+    secret: StandardWebhooksSigner::generateSecret(), // 'whsec_<base64>'; store it, share it with the receiver
+);
+
+$headers = (new StandardWebhooksSigner())->sign(event: $event, endpoint: $endpoint, at: $clock->now());
+// [
+//     'webhook-id' => '<event id>',
+//     'webhook-timestamp' => '1614265330',
+//     'webhook-signature' => 'v1,<hmac base64>',
+// ]
+
+$verified = (new StandardWebhooksVerifier(clock: $clock))->verify(
+    payload: (string) $request->getBody(),
+    headers: $request->getHeaders(),
+    secrets: new WebhookSecrets('whsec_...'),
+);
+```
+
+Чем формат отличается от собственного формата пакета:
+
+- **Секрет записан в base64**, с необязательным префиксом `whsec_`, а ключом
+  служат декодированные байты. Так секрет читают эталонные библиотеки, поэтому
+  одна и та же строка работает на обеих сторонах. Секрет не в base64 — это
+  `InvalidArgumentException` и у подписчика, и у проверяющего: ошибка в
+  настройке, а не свойство запроса.
+- **В id события не должно быть `.`** Подписывается строка
+  `id.timestamp.payload` без префиксов длины, поэтому с точкой в id одна
+  подпись подходит к двум разным сообщениям. Подписчик бросает исключение,
+  проверяющий возвращает `null`. `WebhookEvent::create()` без `id` даёт 32
+  шестнадцатеричных символа и подходит.
+- **Во время смены секрета** заголовок несёт по одной `v1,<base64>` на каждый
+  секрет, через пробел. Подписи других версий (асимметричные) пропускаются:
+  пакет их не создаёт и не проверяет.
+- **Префикс заголовков — аргумент конструктора** обоих классов:
+  `headerPrefix: 'svix'` даёт `svix-id`, `svix-timestamp`, `svix-signature`.
+
+Тесты сверяют оба класса с контрольным вектором спецификации и с
+`standard-webhooks/standard-webhooks` в обе стороны.
+
 ### Смена секрета
 
 У эндпоинта может быть несколько секретов сразу: сначала текущий, затем те,
@@ -336,6 +388,25 @@ Host сравнивается так, как его видит резолвер:
 | `__construct(clock, toleranceSeconds?, signatureHeader?, idHeader?)` | Допуск по умолчанию 300 с, в обе стороны, включительно |
 | `verify(payload, headers, secrets)` | Сравнивает каждый `v1` с каждым секретом через `hash_equals` |
 
+### StandardWebhooksSigner
+
+Подписывает `"{eventId}.{timestamp}.{payload}"` через HMAC-SHA256 и возвращает `webhook-id`, `webhook-timestamp` и `webhook-signature: v1,<base64>`, по одной подписи на каждый секрет эндпоинта через пробел — формат [Standard Webhooks](https://www.standardwebhooks.com).
+
+| Метод | Описание |
+|---|---|
+| `__construct(headerPrefix?)` | По умолчанию `webhook`. Префикс, не являющийся именем поля HTTP, отклоняется |
+| `sign(event, endpoint, at)` | Возвращает три заголовка. Бросает `InvalidArgumentException`, если в id события есть `.`, время не позже начала Unix-эпохи или секрет не в base64 |
+| `generateSecret()` | Статический. `whsec_` и 32 случайных байта в base64 |
+
+### StandardWebhooksVerifier
+
+Проверяет формат Standard Webhooks, кто бы его ни отправил.
+
+| Метод | Описание |
+|---|---|
+| `__construct(clock, toleranceSeconds?, headerPrefix?)` | Допуск по умолчанию 300 секунд, в обе стороны, включительно |
+| `verify(payload, headers, secrets)` | Сравнивает каждую подпись `v1` с каждым секретом через `hash_equals`; для id события с `.` возвращает `null`. Бросает `InvalidArgumentException`, если секрет не в base64 |
+
 ### VerifiedWebhook
 
 | Свойство | Описание |
@@ -470,6 +541,7 @@ Backed string enum с тремя случаями:
   разделитель, который может встретиться внутри них, позволяет пересобрать
   перехваченную доставку под той же подписью — с другим payload-ом и другим
   nonce для replay guard.
+- В сообщении Standard Webhooks префиксов длины нет. `StandardWebhooksSigner` и `StandardWebhooksVerifier` возвращают однозначность разбора тем, что отказывают id события с `.`.
 - `WebhookDelivery` хранит только URL эндпоинта, но не секрет. Именно поэтому
   credentials в URL отклоняются: URL дословно сохраняется в каждой записи о
   доставке; для аутентификации есть `headers`.
