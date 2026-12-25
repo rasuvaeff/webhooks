@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 — 2026-12-24
 
 - First release under the new name. This is `rasuvaeff/yii3-webhooks` 3.0.0 moved to `rasuvaeff/webhooks`: the package never depended on Yii, and the name now says so. The namespace is `Rasuvaeff\Webhooks` (was `Rasuvaeff\Yii3Webhooks`); classes, behaviour, statuses and the signature format are unchanged. There are no class aliases, and the package declares a `conflict` with `rasuvaeff/yii3-webhooks`, so the two cannot be installed side by side. See `UPGRADE.md`. The history up to 3.0.0 stays in the [yii3-webhooks changelog](https://github.com/rasuvaeff/yii3-webhooks/blob/master/CHANGELOG.md).
 - **Breaking: signing is format-agnostic.** `WebhookSigner::sign(event, endpoint, at)` now returns the request headers that carry the signature instead of a `WebhookSignature`, so the header names and the encoding belong to the signer and a dispatcher copies what it gets. `WebhookVerifier` is now an interface, `verify(payload, headers, secrets): ?VerifiedWebhook`; the HMAC implementation is `HmacSha256Verifier`. This is what lets another wire format (Standard Webhooks) arrive later as an addition. With one secret `HmacSha256Signer` produces exactly the bytes of `yii3-webhooks` 2.x/3.x — receivers need no change; the header names are constructor arguments with the previous values as defaults.

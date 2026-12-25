@@ -31,6 +31,7 @@
         "infection/infection": "^0.35",
         "maglnet/composer-require-checker": "^4.17",
         "rasuvaeff/pinned-http-client": "^1.1",
+        "rasuvaeff/property-testing-core": "^1.3",
         "rasuvaeff/property-testing-sim": "^0.1",
         "rasuvaeff/property-testing-testo": "^1.0",
         "rasuvaeff/rector-named-literals": "^1.0",
